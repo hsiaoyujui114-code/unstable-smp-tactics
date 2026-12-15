@@ -19,7 +19,7 @@ export type CityBuildings = Partial<Record<BuildingId, number>>;
 export type CityTier = 'small' | 'medium' | 'capital' | 'famous'; // famous: 名城（高於 capital，如靜滯核心城／Proton 監獄）
 export type NodeType = 'city' | 'pass' | 'ferry';
 
-export type TerrainType = 'plain' | 'forest' | 'mountain' | 'water' | 'wall';
+export type TerrainType = 'plain' | 'forest' | 'mountain' | 'water' | 'wall' | 'fire'; // fire：TNT/火攻燒出的火焰格，站上面每回合扣血
 
 export type UnitCategory = 'infantry' | 'cavalry' | 'archer' | 'navy' | 'siege' | 'supply';
 export type UnitTier = 1 | 2 | 3;
@@ -274,6 +274,8 @@ export interface BattleUnit {
     noCounterTurns: number;   // 地獄潛入指揮奇襲
     immuneControlUsed: boolean; // Newtopia 守衛隊
     diluUsed: boolean;        // 的盧
+    rootedTurns?: number;     // 蜘蛛網陷阱：不能移動（舊存檔可缺）
+    woundedTurns?: number;    // PvP 決鬥負傷：PvP/指揮 -10（舊存檔可缺）
   };
   cooldowns: Record<string, number>;
   equippedStratagems: string[];
@@ -330,6 +332,9 @@ export interface BattleState {
   duelWinsByGeneral: Record<string, number>; // 單挑勝計數（按獲勝角色 id），供雙軌升級任務軌計數
   originNodeId?: string; // 出征出發城 id：戰敗時生還者歸隊用（未出征／計謀突襲時為空）
   duel: DuelState | null;
+  debate?: DebateState | null; // 談判戰（舊存檔可缺）
+  fireTurns?: Record<string, number>; // 火焰格剩餘回合（key="x,y"，舊存檔可缺）
+  turnLimit?: number; // 回合上限，超過判守方勝（舊存檔可缺，預設 20）
   finished: boolean;
   winner: 'attacker' | 'defender' | 'draw' | null;
   summary?: {
@@ -340,7 +345,7 @@ export interface BattleState {
   };
 }
 
-export type DuelMove = 'heavy' | 'defend' | 'ultimate' | 'trick';
+export type DuelMove = 'smash' | 'guard' | 'counter' | 'ultimate'; // 重錘猛擊/盾牌格擋/反擊連段/必殺技
 
 export interface DuelState {
   attackerUnitId: string;
@@ -355,10 +360,42 @@ export interface DuelState {
   defenderMaxHp: number;
   attackerStamina: number;
   defenderStamina: number;
-  attackerTrickUsed: boolean;
-  defenderTrickUsed: boolean;
-  attackerHasQinglong: boolean;
-  defenderHasQinglong: boolean;
+  attackerGeneralId?: string; // 必殺技名稱對照（舊存檔可缺）
+  defenderGeneralId?: string;
+  attackerSpirit?: number; // 鬥志 0..100，>=50 可放必殺技
+  defenderSpirit?: number;
+  lastAttackerMove?: DuelMove | null; // 上一回合出招（畫面動畫用）
+  lastDefenderMove?: DuelMove | null;
+  attackerTrickUsed?: boolean; // 舊欄位相容（新決鬥不用）
+  defenderTrickUsed?: boolean;
+  attackerHasQinglong?: boolean;
+  defenderHasQinglong?: boolean;
+  round: number; // 1..5
+  logs: string[];
+  finished: boolean;
+  winner: 'attacker' | 'defender' | 'draw' | null;
+}
+
+// 談判戰（舌戰）：5 回合出牌相剋，論點值 100，贏家讓敵軍混亂 2 回合。
+export type DebateCard = 'evidence' | 'threat' | 'promise' | 'expose';
+
+export interface DebateState {
+  attackerUnitId: string; // 發起方（玩家操作的一方）
+  defenderUnitId: string;
+  attackerName: string;
+  defenderName: string;
+  attackerGeneralId: string;
+  defenderGeneralId: string;
+  attackerZhi: number; // 計謀
+  defenderZhi: number;
+  attackerMei: number; // 號召
+  defenderMei: number;
+  attackerPoints: number; // 論點值
+  defenderPoints: number;
+  attackerHand: Record<DebateCard, number>;
+  defenderHand: Record<DebateCard, number>;
+  lastAttackerCard: DebateCard | null;
+  lastDefenderCard: DebateCard | null;
   round: number; // 1..5
   logs: string[];
   finished: boolean;

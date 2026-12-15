@@ -2,6 +2,14 @@ import { EQUIPMENT_MAP, GENERAL_BONDS } from '../data/equipment';
 import { getFormationCounterMult } from '../data/formations';
 import { TERRAIN_INFO, UNIT_COUNTER_MATRIX, UNIT_MAP } from '../data/units';
 import { navalModifier } from '../utils/round7';
+import { hexDistance, hexNeighbors } from './hex';
+
+export { hexDistance };
+
+/** 飛行單位（鞘翅飛行隊）：無視地形移動消耗、可進水域。 */
+export function isFlyingUnit(unitId: string): boolean {
+  return unitId === 't1_light_cav';
+}
 import {
   BattleState,
   BattleUnit,
@@ -41,6 +49,12 @@ export function getEffectiveStats(unit: BattleUnit, allUnits: BattleUnit[]): Gen
       if (bond.id === 'wolong_fengchu') s.zhi += 8;
       if (bond.id === 'five_wei') s.tong += 8;
     }
+  }
+
+  // PvP 決鬥負傷：PvP/指揮 -10（woundedTurns 期間）
+  if ((unit.status?.woundedTurns ?? 0) > 0) {
+    s.wu = Math.max(1, s.wu - 10);
+    s.tong = Math.max(1, s.tong - 10);
   }
 
   // Fatigue tier stat scaling
@@ -204,6 +218,7 @@ export function getUnitMoveRange(unit: BattleUnit): number {
   if (stamPct < 0.4) move -= 2;
   else if (stamPct < 0.8) move -= 1;
 
+  if ((unit.status.rootedTurns ?? 0) > 0) return 0; // 蜘蛛網陷阱：不能移動
   if (unit.status.slowedTurns > 0) move = Math.max(1, Math.floor(move * 0.5));
   if (unit.status.chainedTurns > 0) return 0;
   return Math.max(1, move);
@@ -222,7 +237,7 @@ export function getTileMoveCost(
   terrain: TerrainType,
   unit: BattleUnit,
   gateBreached: boolean,
-  elevationDiff = 0 // 第五輪：上坡（目的地比現在高）多耗 1 移動力，下坡不加
+  elevationDiff = 0 // 上坡（目的地比現在高）多耗 1 移動力，下坡不加；飛行單位無視
 ): number {
   const uDef = UNIT_MAP[unit.unitId];
   if (!uDef) return 1;
@@ -231,24 +246,27 @@ export function getTileMoveCost(
     if (gateBreached) return 1;
     return 99;
   }
+  if (isFlyingUnit(unit.unitId)) return 1; // 鞘翅飛行：森林/山地/水域/火焰都照飛
   let cost = 1;
   if (terrain === 'water') {
-    cost = uDef.category === 'navy' ? 1 : 3;
+    // 水域只有小船隊（navy）與飛行單位能進；已經站在水裡的單位可以走出來（目的地不是水就不擋）
+    cost = uDef.category === 'navy' ? 1 : 99;
   } else if (terrain === 'forest') {
-    cost = uDef.isWudang ? 1 : 2;
+    cost = uDef.isWudang ? 1 : 2; // 森林移動消耗 +1
   } else if (terrain === 'mountain') {
     if (uDef.isWudang) cost = 1;
-    else if (uDef.category === 'cavalry') cost = 3;
-    else cost = 2;
+    else cost = 3; // 山地移動消耗 +2
+  } else if (terrain === 'fire') {
+    cost = 2; // 踩過火焰格要繞一下
   }
-  if (elevationDiff > 0) cost += elevationDiff; // 上坡更費力
+  if (cost < 99 && elevationDiff > 0) cost += elevationDiff; // 上坡更費力
   return cost;
 }
 
 export function getReachableTiles(state: BattleState, unit: BattleUnit): Set<string> {
   const maxMove = getUnitMoveRange(unit);
   const reachable = new Set<string>();
-  if (maxMove <= 0 || unit.status.confusedTurns > 0 || unit.status.chainedTurns > 0) {
+  if (maxMove <= 0 || unit.status.confusedTurns > 0 || unit.status.chainedTurns > 0 || (unit.status.rootedTurns ?? 0) > 0) {
     return reachable;
   }
 
@@ -267,19 +285,11 @@ export function getReachableTiles(state: BattleState, unit: BattleUnit): Set<str
     }
   }
 
-  const dirs = [
-    [1, 0],
-    [-1, 0],
-    [0, 1],
-    [0, -1],
-  ];
 
   while (queue.length > 0) {
     queue.sort((a, b) => a.cost - b.cost);
     const cur = queue.shift()!;
-    for (const [dx, dy] of dirs) {
-      const nx = cur.x + dx;
-      const ny = cur.y + dy;
+    for (const { x: nx, y: ny } of hexNeighbors(cur.x, cur.y)) {
       if (nx < 0 || ny < 0 || nx >= state.gridSize || ny >= state.gridSize) continue;
       const key = `${nx},${ny}`;
       if (occupiedByEnemy.has(key)) continue;
@@ -304,7 +314,8 @@ export function getReachableTiles(state: BattleState, unit: BattleUnit): Set<str
         // Check enemy ZoC unless 重錘錐形陣
         const adjacentToEnemy =
           unit.formation !== 'zhuixing' &&
-          dirs.some(([ex, ey]) => occupiedByEnemy.has(`${nx + ex},${ny + ey}`));
+          !isFlyingUnit(unit.unitId) &&
+          hexNeighbors(nx, ny).some((n) => occupiedByEnemy.has(`${n.x},${n.y}`));
         if (!adjacentToEnemy) {
           queue.push({ x: nx, y: ny, cost: nextCost });
         }
@@ -318,7 +329,8 @@ export function calculatePhysicalDamage(
   state: BattleState,
   attacker: BattleUnit,
   defender: BattleUnit,
-  movedTiles = 0
+  movedTiles = 0,
+  options?: { deterministic?: boolean } // 傷害預測用：不擲暴擊骰
 ): { damage: number; isCrit: boolean } {
   const atkDef = UNIT_MAP[attacker.unitId];
   const defDef = UNIT_MAP[defender.unitId];
@@ -348,7 +360,7 @@ export function calculatePhysicalDamage(
     (u) =>
       u.side === attacker.side &&
       u.troops > 0 &&
-      manhattan(u.x, u.y, defender.x, defender.y) === 1
+      hexDistance(u.x, u.y, defender.x, defender.y) === 1
   ).length;
   const isFlanking = adjacentAllies >= 2;
 
@@ -432,7 +444,7 @@ export function calculatePhysicalDamage(
   }
 
   // Short bow melee penalty -30%
-  const dist = manhattan(attacker.x, attacker.y, defender.x, defender.y);
+  const dist = hexDistance(attacker.x, attacker.y, defender.x, defender.y);
   if (attacker.unitId === 't1_short_bow' && dist === 1) {
     raw *= 0.7;
   }
@@ -463,7 +475,7 @@ export function calculatePhysicalDamage(
   // 詐降陷阱／不死圖騰決戰：下次普攻必定暴擊（#52：普攻本無命中判定，「必中」以必暴擊體現；計謀必中維持原樣走 calculateStratagemChance）
   if (attacker.status.kuroActive) critChance = 1.0;
 
-  const isCrit = Math.random() < critChance;
+  const isCrit = options?.deterministic ? false : Math.random() < critChance;
   if (isCrit) raw *= 1.4;
 
   // 盾牌擋箭回收 mitigation vs archer
@@ -523,4 +535,17 @@ export function calculateStratagemChance(
     successRate,
     seeThroughRate: Math.min(0.85, seeThroughRate),
   };
+}
+
+/** 傷害預測（攻擊前顯示）：不擲骰的預估傷害，暴擊時約 ×1.4。 */
+export function estimateAttackDamage(
+  state: BattleState,
+  attacker: BattleUnit,
+  defender: BattleUnit
+): { damage: number; critDamage: number } {
+  const { damage } = calculatePhysicalDamage(state, attacker, defender, attacker.movedTiles || 0, {
+    deterministic: true,
+  });
+  const cap = Math.max(Math.round(defender.troops * 0.35), Math.min(defender.troops, 600));
+  return { damage, critDamage: Math.min(cap, Math.round(damage * 1.4)) };
 }

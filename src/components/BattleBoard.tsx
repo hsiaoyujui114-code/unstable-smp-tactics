@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { WEATHER_INFO } from '../data/equipment';
 import { getGeneralDeed } from '../data/deeds';
 import { FORMATION_COUNTERS, formationMatchup } from '../data/formations';
@@ -11,6 +11,13 @@ import { GeneralAvatar } from './GeneralAvatar';
 import { HowToPlayModal } from './HowToPlayModal';
 import {
   attackBattleUnit,
+  beginSideTurn,
+  checkBattleFinished,
+  closeDebateModal,
+  resolveDebateRound,
+  runAiBattleTurn,
+  startBattleDebate,
+  waitBattleUnit,
   combinedAttackAvailability,
   COMBINED_ATTACK_RULES,
   executeCombinedAttack,
@@ -29,12 +36,14 @@ import {
 } from '../engine/battleEngine';
 import {
   calculateStratagemChance,
+  estimateAttackDamage,
   getEffectiveStats,
   getReachableTiles,
   getUnitAttackRange,
-  manhattan,
 } from '../engine/combat';
-import { BattleState, DuelMove, FormationId } from '../types/game';
+import { DEBATE_CARD_LABEL, DUEL_MOVE_LABEL, duelUltimateName, hexDistance } from '../engine/hex';
+import { isSoundEnabled, playSound, setSoundEnabled } from '../utils/sound';
+import { BattleState, DebateCard, DuelMove, FormationId } from '../types/game';
 import { SIEGE_ENGINES, SHIP_TYPES } from '../data/round11';
 import { siegeEngineDamage, fireShipDamage, navalWindModifier } from '../utils/round11';
 import { loadUiSettings, saveUiSettings, applyUiSettings, type UiSettings } from '../utils/uiSettings';
@@ -122,10 +131,54 @@ function WallTile({ state }: { state: 'intact' | 'damaged' | 'breached' }) {
 }
 
 export const BattleBoard: React.FC<BattleBoardProps> = ({
-  battle,
+  battle: propBattle,
   onUpdateBattle,
   onFinishBattle,
 }) => {
+  // AI 回合動畫：先顯示換邊狀態，再顯示 AI 行動結果（單位滑動），最後才寫回上層
+  const [aiPreview, setAiPreview] = useState<BattleState | null>(null);
+  const [aiAnimating, setAiAnimating] = useState(false);
+  const battle = aiPreview ?? propBattle;
+  const [previewTargetId, setPreviewTargetId] = useState<string | null>(null);
+  const [soundOn, setSoundOn] = useState<boolean>(() => isSoundEnabled());
+  const [floaters, setFloaters] = useState<Array<{ key: number; x: number; y: number; text: string; kind: 'dmg' | 'heal' }>>([]);
+  const prevTroopsRef = useRef<Map<string, number>>(new Map());
+  const floaterKeyRef = useRef(0);
+
+  // 傷害浮字：兵力變化時在單位位置跳出 -N
+  useEffect(() => {
+    const prev = prevTroopsRef.current;
+    const next = new Map<string, number>();
+    const newFloaters: typeof floaters = [];
+    for (const u of battle.units) {
+      next.set(u.id, u.troops);
+      const before = prev.get(u.id);
+      if (before !== undefined && before !== u.troops && u.troops > 0) {
+        const diff = u.troops - before;
+        newFloaters.push({
+          key: ++floaterKeyRef.current,
+          x: u.x,
+          y: u.y,
+          text: diff < 0 ? `${diff}` : `+${diff}`,
+          kind: diff < 0 ? 'dmg' : 'heal',
+        });
+      }
+    }
+    prevTroopsRef.current = next;
+    if (newFloaters.length > 0) {
+      setFloaters((f) => [...f, ...newFloaters]);
+      const keys = new Set(newFloaters.map((f) => f.key));
+      window.setTimeout(() => setFloaters((f) => f.filter((x) => !keys.has(x.key))), 1300);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [battle.units]);
+
+  useEffect(() => {
+    if (battle.finished) {
+      playSound(battle.winner === (battle.isAutoAttacker ? 'defender' : 'attacker') ? 'victory' : 'defeat');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [battle.finished]);
   // 第八輪：玩家方——攻方由 AI 操作時玩家是守方，反之玩家是攻方。
   // 所有選取／下令都必須同時符合「玩家方＋行動方」，敵軍不可選、不可下令。
   const playerSide: 'attacker' | 'defender' = battle.isAutoAttacker ? 'defender' : 'attacker';
@@ -204,8 +257,40 @@ export const BattleBoard: React.FC<BattleBoardProps> = ({
     Math.abs(wallCol - selectedUnit.x) >= attackRange.min &&
     Math.abs(wallCol - selectedUnit.x) <= attackRange.max;
 
+  const handleEndTurn = () => {
+    if (!isPlayerTurn || aiAnimating || battle.finished) return;
+    setPreviewTargetId(null);
+    playSound('click');
+    if (uiSettings.skipAnimations) {
+      onUpdateBattle(endBattleSideTurn(battle));
+      return;
+    }
+    const step1 = checkBattleFinished(beginSideTurn(battle));
+    const aiWillAct =
+      !step1.finished &&
+      ((step1.activeSide === 'defender' && step1.isAutoDefender) ||
+        (step1.activeSide === 'attacker' && step1.isAutoAttacker));
+    if (!aiWillAct) {
+      onUpdateBattle(endBattleSideTurn(battle));
+      return;
+    }
+    setAiAnimating(true);
+    setAiPreview(step1);
+    const speed = uiSettings.battleSpeed || 1;
+    window.setTimeout(() => {
+      const step2 = runAiBattleTurn(step1);
+      setAiPreview(step2);
+      playSound('battle');
+      window.setTimeout(() => {
+        setAiPreview(null);
+        setAiAnimating(false);
+        onUpdateBattle(step2);
+      }, 950 / speed);
+    }, 650 / speed);
+  };
+
   const handleTileClick = (x: number, y: number) => {
-    if (battle.finished || battle.duel) return;
+    if (battle.finished || battle.duel || battle.debate || aiAnimating) return;
     const occupant = battle.units.find(
       (u) => u.troops > 0 && u.x === x && u.y === y && (!u.status.hidden || u.side === playerSide)
     );
@@ -215,7 +300,7 @@ export const BattleBoard: React.FC<BattleBoardProps> = ({
       const sDef = STRATAGEM_MAP[castingStratagemId];
       if (occupant && sDef) {
         const isFriendlySkill = castingStratagemId === 'reverse_host';
-        const dist = manhattan(selectedUnit.x, selectedUnit.y, occupant.x, occupant.y);
+        const dist = hexDistance(selectedUnit.x, selectedUnit.y, occupant.x, occupant.y);
         const rightSide = isFriendlySkill
           ? occupant.side === selectedUnit.side && occupant.id !== selectedUnit.id
           : occupant.side !== selectedUnit.side;
@@ -248,6 +333,7 @@ export const BattleBoard: React.FC<BattleBoardProps> = ({
     }
     if (occupant && occupant.side === playerSide) {
       setSelectedId(occupant.id);
+      setPreviewTargetId(null);
       setHint(null);
       return;
     }
@@ -258,10 +344,19 @@ export const BattleBoard: React.FC<BattleBoardProps> = ({
         setHint('本回合行動已用完，請按「結束本回合」。');
         return;
       }
-      const dist = manhattan(selectedUnit.x, selectedUnit.y, occupant.x, occupant.y);
+      const dist = hexDistance(selectedUnit.x, selectedUnit.y, occupant.x, occupant.y);
       if (dist >= attackRange.min && dist <= attackRange.max) {
-        onUpdateBattle(attackBattleUnit(battle, selectedUnit.id, occupant.id));
-        setHint(null);
+        // 傷害預測：先點敵人看預估傷害，再點一次（或按確認攻擊）才真的打
+        if (previewTargetId === occupant.id) {
+          playSound('battle');
+          onUpdateBattle(attackBattleUnit(battle, selectedUnit.id, occupant.id));
+          setPreviewTargetId(null);
+          setHint(null);
+        } else {
+          setPreviewTargetId(occupant.id);
+          playSound('click');
+          setHint(null);
+        }
         return;
       }
       setHint(
@@ -272,6 +367,8 @@ export const BattleBoard: React.FC<BattleBoardProps> = ({
 
     // Move selected unit
     if (!occupant && selectedUnit && !selectedUnit.moved && reachable.has(`${x},${y}`)) {
+      playSound('march');
+      setPreviewTargetId(null);
       onUpdateBattle(moveBattleUnit(battle, selectedUnit.id, x, y));
       setHint(null);
     } else if (!occupant && selectedUnit && selectedUnit.acted) {
@@ -305,9 +402,25 @@ export const BattleBoard: React.FC<BattleBoardProps> = ({
           (u) =>
             u.side !== selectedUnit.side &&
             u.troops > 0 &&
-            manhattan(u.x, u.y, selectedUnit.x, selectedUnit.y) === 1
+            hexDistance(u.x, u.y, selectedUnit.x, selectedUnit.y) === 1
         )
       : null;
+
+  // 談判戰：距離 2 格內的敵方領隊
+  const debateEnemies =
+    selectedUnit && !selectedUnit.acted && selectedUnit.side === playerSide && selectedUnit.side === battle.activeSide
+      ? battle.units.filter(
+          (u) =>
+            u.side !== selectedUnit.side &&
+            u.troops > 0 &&
+            !u.status.hidden &&
+            hexDistance(u.x, u.y, selectedUnit.x, selectedUnit.y) <= 2
+        )
+      : [];
+
+  const previewTarget = previewTargetId
+    ? battle.units.find((u) => u.id === previewTargetId && u.troops > 0) || null
+    : null;
 
   // 第六輪：陣剋對照的參考敵軍——優先看鄰接敵軍，否則看離我最近的存活敵軍
   const matchupEnemy = useMemo(() => {
@@ -318,8 +431,8 @@ export const BattleBoard: React.FC<BattleBoardProps> = ({
       adjacentEnemy ??
       [...enemies].sort(
         (a, b) =>
-          manhattan(a.x, a.y, selectedUnit.x, selectedUnit.y) -
-          manhattan(b.x, b.y, selectedUnit.x, selectedUnit.y)
+          hexDistance(a.x, a.y, selectedUnit.x, selectedUnit.y) -
+          hexDistance(b.x, b.y, selectedUnit.x, selectedUnit.y)
       )[0]
     );
   }, [battle.units, selectedUnit, adjacentEnemy]);
@@ -401,11 +514,11 @@ export const BattleBoard: React.FC<BattleBoardProps> = ({
         <div className="battle-header">
           <div>
             <h2>
-              戰場：{battle.targetNodeName}（{battle.gridSize}×{battle.gridSize}{' '}
+              戰場：{battle.targetNodeName}（六角格 {battle.gridSize}×{battle.gridSize}{' '}
               {battle.isSiege ? '攻據點戰' : '野戰'}）
             </h2>
             <div className="battle-meta">
-              <span>第 {battle.turn} 回合</span>
+              <span>第 {battle.turn} / {battle.turnLimit ?? 20} 回合（上限到守方勝）</span>
               <span>行動方：{battle.activeSide === 'attacker' ? '攻方' : '守方'}</span>
               <span>
                 天氣：{WEATHER_INFO[battle.weather].name}（{WEATHER_INFO[battle.weather].desc}）
@@ -430,6 +543,18 @@ export const BattleBoard: React.FC<BattleBoardProps> = ({
           <div className="battle-header-actions">
             <button className="btn-secondary" onClick={() => setShowHowTo(true)}>
               ❓ 怎麼玩
+            </button>
+            <button
+              className="btn-secondary"
+              title={soundOn ? '關閉音效' : '開啟音效'}
+              onClick={() => {
+                const next = !soundOn;
+                setSoundOn(next);
+                setSoundEnabled(next);
+                if (next) playSound('click');
+              }}
+            >
+              {soundOn ? '🔊 音效開' : '🔇 音效關'}
             </button>
             {!battle.finished && (
               <>
@@ -473,11 +598,11 @@ export const BattleBoard: React.FC<BattleBoardProps> = ({
                 </button>
                 <button
                   className="btn-primary"
-                  disabled={!isPlayerTurn}
+                  disabled={!isPlayerTurn || aiAnimating}
                   title={isPlayerTurn ? undefined : '現在是敵軍回合，不能下令'}
-                  onClick={() => onUpdateBattle(endBattleSideTurn(battle))}
+                  onClick={handleEndTurn}
                 >
-                  {isPlayerTurn ? '結束本回合' : '敵軍回合中…'}
+                  {aiAnimating ? '敵軍行動中…' : isPlayerTurn ? '結束本回合' : '敵軍回合中…'}
                 </button>
               </>
             )}
@@ -517,7 +642,7 @@ export const BattleBoard: React.FC<BattleBoardProps> = ({
         )}
 
         <div className="battle-body">
-          {/* Square Grid */}
+          {/* 六角格戰場（odd-r offset，pointy-top） */}
           <div
             className="grid-panel"
             style={{
@@ -526,95 +651,183 @@ export const BattleBoard: React.FC<BattleBoardProps> = ({
               backgroundPosition: 'center',
             }}
           >
-            <div
-              className="square-grid"
-              style={{
-                gridTemplateColumns: `repeat(${battle.gridSize}, 1fr)`,
-              }}
-            >
-              {battle.terrain.map((row, y) =>
-                row.map((t, x) => {
-                  const unit = battle.units.find(
-                    (u) => u.troops > 0 && u.x === x && u.y === y && (!u.status.hidden || u.side === playerSide)
-                  );
-                  const isReach = reachable.has(`${x},${y}`);
-                  const isSelected = unit && unit.id === selectedUnit?.id;
-                  const inAtkRange =
-                    selectedUnit &&
-                    !selectedUnit.acted &&
-                    unit &&
-                    unit.side !== selectedUnit.side &&
-                    manhattan(selectedUnit.x, selectedUnit.y, x, y) >= attackRange.min &&
-                    manhattan(selectedUnit.x, selectedUnit.y, x, y) <= attackRange.max;
-                  const inStratRange =
-                    castingStratagemId &&
-                    selectedUnit &&
-                    unit &&
-                    manhattan(selectedUnit.x, selectedUnit.y, x, y) <=
-                      (STRATAGEM_MAP[castingStratagemId]?.range || 0);
-
-                  const elev = battle.elevation?.[y]?.[x] ?? 0; // 第五輪：該格高度 0 低／1 平／2 高
-
-                  return (
-                    <div
-                      key={`${x}-${y}`}
-                      className={`grid-tile terrain-${t} ${isReach ? 'tile-reach' : ''} ${
-                        inAtkRange ? 'tile-attackable' : ''
-                      } ${inStratRange ? 'tile-strat' : ''} ${isSelected ? 'tile-selected' : ''}`}
-                      onClick={() => handleTileClick(x, y)}
-                      title={`(${x},${y}) ${TERRAIN_INFO[t].name}: ${TERRAIN_INFO[t].desc}`}
-                    >
-                      {/* 第五輪：地形用本地 SVG 畫（真樹／山峰／水波／據點圍牆），不用 emoji */}
-                      {!unit && t === 'forest' && <ForestTrees x={x} y={y} />}
-                      {!unit && t === 'mountain' && <MountainPeaks />}
-                      {!unit && t === 'water' && <WaterWaves />}
-                      {!unit && t === 'wall' && <WallTile state={wallState} />}
-                      <span className="tile-terrain-tag">
-                        {t === 'plain' ? '' : TERRAIN_INFO[t].name.slice(0, 1)}
-                      </span>
-                      {/* 第五輪：高低標示——高地 ▲、低地 ▽，一眼看出誰站得高 */}
-                      {elev === 2 && <span className="tile-elev">▲高</span>}
-                      {elev === 0 && t !== 'water' && <span className="tile-elev">▽低</span>}
-                      {unit && (
-                        <div
-                          className={`unit-token side-${unit.side} ${unit.acted ? 'acted' : ''} ${combinedFlash ? 'battle-anim-allout' : unit.status.burnTurns > 0 ? 'battle-anim-fire' : unit.acted ? 'battle-anim-hit' : ''}`}
-                          style={{
-                            borderColor: FACTION_META[unit.faction].color,
-                            backgroundColor: FACTION_META[unit.faction].bg,
-                          }}
-                        >
-                          {/* 第五輪：棋盤上的單位卡也要有角色頭像（攻守雙方都有） */}
-                          <GeneralAvatar
-                            generalId={unit.generalId}
-                            name={unit.generalName}
-                            faction={unit.faction}
-                            primaryStat={GENERAL_SEED_MAP[unit.generalId]?.primaryStat || 'wu'}
-                            size={26}
+            {(() => {
+              const cols = battle.gridSize;
+              const rows = battle.gridSize;
+              const size = 30;
+              const w = Math.sqrt(3) * size;
+              const viewW = w * (cols + 0.5);
+              const viewH = size * (1.5 * rows + 0.5);
+              const center = (x: number, y: number) => ({
+                cx: w * (x + 0.5 + (y % 2 === 1 ? 0.5 : 0)),
+                cy: size * (1.5 * y + 1),
+              });
+              const points = (x: number, y: number) => {
+                const { cx, cy } = center(x, y);
+                return Array.from({ length: 6 }, (_, i) => {
+                  const angle = (Math.PI / 180) * (60 * i - 90);
+                  return `${(cx + size * 0.96 * Math.cos(angle)).toFixed(1)},${(cy + size * 0.96 * Math.sin(angle)).toFixed(1)}`;
+                }).join(' ');
+              };
+              const terrainFill: Record<string, string> = {
+                plain: '#3f6212',
+                forest: '#14532d',
+                mountain: '#57534e',
+                water: '#1d4ed8',
+                wall: '#292524',
+                fire: '#9a3412',
+              };
+              const terrainIcon: Record<string, string> = {
+                plain: '',
+                forest: '🌲',
+                mountain: '⛰️',
+                water: '🌊',
+                wall: '🧱',
+                fire: '🔥',
+              };
+              const visibleUnits = battle.units.filter(
+                (u) => u.troops > 0 && (!u.status.hidden || u.side === playerSide)
+              );
+              return (
+                <div className="hex-board-wrap">
+                  <svg
+                    className="hex-board"
+                    viewBox={`0 0 ${viewW} ${viewH}`}
+                    role="img"
+                    aria-label="六角格戰場"
+                  >
+                    {battle.terrain.map((row, y) =>
+                      row.map((t, x) => {
+                        const unit = visibleUnits.find((u) => u.x === x && u.y === y);
+                        const isReach = reachable.has(`${x},${y}`);
+                        const isSelected = unit && unit.id === selectedUnit?.id;
+                        const distToSel = selectedUnit ? hexDistance(selectedUnit.x, selectedUnit.y, x, y) : 99;
+                        const inAtkRange =
+                          selectedUnit &&
+                          !selectedUnit.acted &&
+                          selectedUnit.side === battle.activeSide &&
+                          distToSel >= attackRange.min &&
+                          distToSel <= attackRange.max;
+                        const enemyHere = unit && selectedUnit && unit.side !== selectedUnit.side;
+                        const inStratRange =
+                          castingStratagemId &&
+                          selectedUnit &&
+                          unit &&
+                          distToSel <= (STRATAGEM_MAP[castingStratagemId]?.range || 0);
+                        const { cx, cy } = center(x, y);
+                        return (
+                          <g key={`${x}-${y}`} onClick={() => handleTileClick(x, y)} className="hex-cell">
+                            <title>{`(${x},${y}) ${TERRAIN_INFO[t].name}: ${TERRAIN_INFO[t].desc}`}</title>
+                            <polygon
+                              points={points(x, y)}
+                              fill={terrainFill[t]}
+                              fillOpacity={isReach ? 0.95 : 0.82}
+                              stroke={
+                                isSelected
+                                  ? '#facc15'
+                                  : enemyHere && inAtkRange
+                                    ? '#f97316'
+                                    : inStratRange
+                                      ? '#c084fc'
+                                      : isReach
+                                        ? '#4ade80'
+                                        : inAtkRange
+                                          ? 'rgba(249,115,22,0.45)'
+                                          : 'rgba(0,0,0,0.55)'
+                              }
+                              strokeWidth={isSelected || (enemyHere && inAtkRange) ? 3.5 : isReach ? 2.5 : 1.2}
+                            />
+                            {isReach && (
+                              <polygon points={points(x, y)} fill="rgba(74,222,128,0.35)" pointerEvents="none" />
+                            )}
+                            {!unit && terrainIcon[t] && (
+                              <text x={cx} y={cy + 6} textAnchor="middle" fontSize="17" pointerEvents="none">
+                                {terrainIcon[t]}
+                              </text>
+                            )}
+                            {t === 'wall' && (
+                              <text x={cx} y={cy - 14} textAnchor="middle" fontSize="9" fill="#fca5a5" fontWeight="bold" pointerEvents="none">
+                                {wallState === 'breached' ? '破' : '牆'}
+                              </text>
+                            )}
+                            {(battle.elevation?.[y]?.[x] ?? 1) === 2 && t !== 'mountain' && (
+                              <text x={cx + 13} y={cy - 12} textAnchor="middle" fontSize="9" fill="#fde68a" pointerEvents="none">
+                                ▲
+                              </text>
+                            )}
+                          </g>
+                        );
+                      })
+                    )}
+                  </svg>
+                  {/* 單位棋子（絕對定位，移動時滑動動畫） */}
+                  {visibleUnits.map((unit) => {
+                    const { cx, cy } = center(unit.x, unit.y);
+                    const isSelected = unit.id === selectedUnit?.id;
+                    return (
+                      <div
+                        key={unit.id}
+                        className={`hex-token side-${unit.side} ${unit.acted ? 'acted' : ''} ${isSelected ? 'selected' : ''} ${previewTargetId === unit.id ? 'preview-target' : ''}`}
+                        style={{
+                          left: `${(cx / viewW) * 100}%`,
+                          top: `${(cy / viewH) * 100}%`,
+                          borderColor: FACTION_META[unit.faction].color,
+                          backgroundColor: FACTION_META[unit.faction].bg,
+                        }}
+                        onClick={() => handleTileClick(unit.x, unit.y)}
+                        title={`${unit.generalName}（${UNIT_MAP[unit.unitId]?.name}）兵力 ${formatTroops(unit.troops)}`}
+                      >
+                        <GeneralAvatar
+                          generalId={unit.generalId}
+                          name={unit.generalName}
+                          faction={unit.faction}
+                          primaryStat={GENERAL_SEED_MAP[unit.generalId]?.primaryStat || 'wu'}
+                          size={22}
+                        />
+                        <div className="token-name">{unit.generalName}</div>
+                        <div className="token-troops-bar">
+                          <div
+                            className="token-troops-fill"
+                            style={{ width: `${Math.max(0, Math.min(100, (unit.troops / unit.maxTroops) * 100))}%` }}
                           />
-                          <div className="token-name">{unit.generalName}</div>
-                          <div className="token-troops">{formatTroops(unit.troops)}</div>
-                          <div className="token-sub">
-                            {UNIT_MAP[unit.unitId]?.category === 'navy' && t === 'water' ? '船・' : ''}{UNIT_MAP[unit.unitId]?.name.slice(0, 3)}
-                            {unit.status.confusedTurns > 0 ? ' 暈' : ''}
-                            {unit.status.burnTurns > 0 ? ' 火' : ''}
-                            {unit.status.chainedTurns > 0 ? ' 鎖' : ''}
-                            {unit.status.hidden ? ' 伏' : ''}
-                          </div>
                         </div>
-                      )}
-                    </div>
-                  );
-                })
-              )}
-            </div>
+                        <div className="token-sub">
+                          {formatTroops(unit.troops)}・{UNIT_MAP[unit.unitId]?.name.slice(0, 3)}
+                          {unit.status.confusedTurns > 0 ? ' 暈' : ''}
+                          {unit.status.burnTurns > 0 ? ' 火' : ''}
+                          {(unit.status.rootedTurns ?? 0) > 0 ? ' 網' : ''}
+                          {(unit.status.woundedTurns ?? 0) > 0 ? ' 傷' : ''}
+                          {unit.status.hidden ? ' 伏' : ''}
+                        </div>
+                      </div>
+                    );
+                  })}
+                  {/* 傷害浮字 */}
+                  {floaters.map((f) => {
+                    const { cx, cy } = center(f.x, f.y);
+                    return (
+                      <div
+                        key={f.key}
+                        className={`damage-floater ${f.kind}`}
+                        style={{ left: `${(cx / viewW) * 100}%`, top: `${(cy / viewH) * 100}%` }}
+                      >
+                        {f.text}
+                      </div>
+                    );
+                  })}
+                  {aiAnimating && <div className="ai-acting-banner">⚔️ 敵軍行動中…</div>}
+                </div>
+              );
+            })()}
             <div className="terrain-legend">
-              <span>平地(防0%)</span>
-              <span>樹林(防+15% 隱形藥水伏擊/火+30%)</span>
-              <span>山地(防+25% 高打低+15%)</span>
-              <span>水域(船隊+30% 非船隊攻-20%)</span>
-              <span>據點圍牆(防+40% 守弓+1程)</span>
-              <span>▲高地打低地+15%（高2級+25%）｜上坡多耗1移動</span>
-              {battle.isSiege && <span>據點圍牆狀態：{wallStateName}</span>}
+              <span>🟩平原</span>
+              <span>🌲森林（移動+1、防+15%）</span>
+              <span>⛰️山地（移動+2、防+25%）</span>
+              <span>🌊水域（船隊/飛行才能進）</span>
+              <span>🧱黑曜石牆（防+40%）</span>
+              <span>🔥火焰格（站上每回合-8%兵）</span>
+              <span>綠格=可移動｜橙框=可攻擊｜點敵人先看傷害預測</span>
+              {battle.isSiege && <span>據點圍牆狀態：{wallStateName}（破門後踏上最右欄核心獲勝）</span>}
             </div>
             {battle.isSiege && (
               <div className="castle-facade" title={`據點大門 ${battle.gateHp}/${battle.maxGateHp}｜據點圍牆 ${battle.wallHp}/${battle.maxWallHp}（${wallStateName}）`}>
@@ -653,6 +866,7 @@ export const BattleBoard: React.FC<BattleBoardProps> = ({
               </div>
             )}
           </div>
+
 
           {/* Right Controls & Logs */}
           <div className="battle-sidebar">
@@ -738,20 +952,85 @@ export const BattleBoard: React.FC<BattleBoardProps> = ({
                     {adjacentEnemy && (
                       <button
                         className="btn-danger"
-                        onClick={() =>
-                          onUpdateBattle(startBattleDuel(battle, selectedUnit.id, adjacentEnemy.id))
-                        }
+                        title="5 回合出招相剋：重錘猛擊＞盾牌格擋＞反擊連段，鬥志滿放必殺技。贏了敵軍大損＋領隊負傷"
+                        onClick={() => {
+                          playSound('battle');
+                          onUpdateBattle(startBattleDuel(battle, selectedUnit.id, adjacentEnemy.id));
+                        }}
                       >
-                        發起單挑（vs {adjacentEnemy.generalName}）
+                        ⚔️ PvP決鬥（vs {adjacentEnemy.generalName}）
+                      </button>
+                    )}
+                    {debateEnemies.map((e) => (
+                      <button
+                        key={e.id}
+                        className="btn-warning"
+                        title="5 回合出牌相剋：證據＞威脅＞承諾，贏了敵軍混亂 2 回合"
+                        onClick={() => {
+                          playSound('click');
+                          onUpdateBattle(startBattleDebate(battle, selectedUnit.id, e.id));
+                        }}
+                      >
+                        💬 談判戰（vs {e.generalName}）
+                      </button>
+                    ))}
+                    {!selectedUnit.acted && selectedUnit.side === battle.activeSide && (
+                      <button
+                        className="btn-secondary"
+                        onClick={() => onUpdateBattle(waitBattleUnit(battle, selectedUnit.id))}
+                      >
+                        ⏸ 待機
                       </button>
                     )}
                   </div>
+                  {previewTarget && selectedUnit && !selectedUnit.acted && (
+                    <div className="attack-preview-box">
+                      {(() => {
+                        const est = estimateAttackDamage(battle, selectedUnit, previewTarget);
+                        const counterRange = getUnitAttackRange(previewTarget, battle.terrain[previewTarget.y][previewTarget.x]);
+                        const dist = hexDistance(selectedUnit.x, selectedUnit.y, previewTarget.x, previewTarget.y);
+                        const willCounter =
+                          previewTarget.troops - est.damage > 0 &&
+                          dist >= counterRange.min &&
+                          dist <= counterRange.max &&
+                          previewTarget.status.confusedTurns === 0;
+                        const counterEst = willCounter
+                          ? Math.round(estimateAttackDamage(battle, previewTarget, selectedUnit).damage * 0.65)
+                          : 0;
+                        return (
+                          <>
+                            <div>
+                              🎯 攻擊 {previewTarget.generalName}（{UNIT_MAP[previewTarget.unitId]?.name}，
+                              {formatTroops(previewTarget.troops)} 兵）：預估造成 <strong>{est.damage}</strong> 傷害
+                              （暴擊 {est.critDamage}）
+                              {willCounter ? `，敵人會反擊約 ${counterEst} 傷害` : '，敵人無法反擊'}
+                            </div>
+                            <div className="btn-wrap">
+                              <button
+                                className="btn-danger"
+                                onClick={() => {
+                                  playSound('battle');
+                                  onUpdateBattle(attackBattleUnit(battle, selectedUnit.id, previewTarget.id));
+                                  setPreviewTargetId(null);
+                                }}
+                              >
+                                ⚔️ 確認攻擊
+                              </button>
+                              <button className="btn-secondary" onClick={() => setPreviewTargetId(null)}>
+                                取消
+                              </button>
+                            </div>
+                          </>
+                        );
+                      })()}
+                    </div>
+                  )}
                   {hint && <div className="hint-text">💡 {hint}</div>}
                   {!hint && !canHitGate && !adjacentEnemy && selectedUnit.side === battle.activeSide && (
                     <div className="hint-text">
                       {selectedUnit.acted
                         ? '本回合行動已用完，請按「結束本回合」。'
-                        : '提示：移動到敵軍旁（射程內）點選敵軍即可攻擊；靠近據點圍牆可猛攻據點門；單挑需與敵軍鄰接。'}
+                        : '提示：點綠格移動，點射程內敵人先看傷害預測；與敵人相鄰可 PvP決鬥，2 格內可談判戰。'}
                     </div>
                   )}
                 </div>
@@ -1043,73 +1322,225 @@ export const BattleBoard: React.FC<BattleBoardProps> = ({
 
         {showHowTo && <HowToPlayModal onClose={() => setShowHowTo(false)} />}
 
-        {/* 5-Round Duel Modal */}
-        {battle.duel && (
-          <div className="duel-overlay">
-            <div className="duel-card battle-anim-duel">
-              <h3>角色單挑（第 {battle.duel.round} / 5 回合）</h3>
-              <div className="duel-bars">
-                <div>
-                  <strong>{battle.duel.attackerName}</strong>（武 {battle.duel.attackerWu}）
-                  <div>
-                    HP: {battle.duel.attackerHp}/{battle.duel.attackerMaxHp}｜體力:{' '}
-                    {battle.duel.attackerStamina}
-                  </div>
-                </div>
-                <div className="vs-badge">VS</div>
-                <div>
-                  <strong>{battle.duel.defenderName}</strong>（武 {battle.duel.defenderWu}）
-                  <div>
-                    HP: {battle.duel.defenderHp}/{battle.duel.defenderMaxHp}｜體力:{' '}
-                    {battle.duel.defenderStamina}
-                  </div>
-                </div>
-              </div>
+{/* PvP 決鬥視窗 */}
+{battle.duel && (
+<div className="duel-overlay">
+<div className="duel-card battle-anim-duel">
+<h3>⚔️ PvP 決鬥（第 {battle.duel.round} / 5 回合）</h3>
+<div className="duel-rules">
+重錘猛擊 ＞ 盾牌格擋 ＞ 反擊連段 ＞ 重錘猛擊｜鬥志滿 50 可放必殺技｜贏了敵軍損失 30% 兵力＋領隊負傷
+</div>
+<div className="duel-versus">
+{(
+[
+{
+name: battle.duel.attackerName,
+gid: battle.duel.attackerGeneralId?? '',
+stat: `PvP ${battle.duel.attackerWu}`,
+hp: battle.duel.attackerHp,
+spirit: battle.duel.attackerSpirit?? 0,
+last: battle.duel.lastAttackerMove,
+side: 'attacker' as const,
+},
+{
+name: battle.duel.defenderName,
+gid: battle.duel.defenderGeneralId?? '',
+stat: `PvP ${battle.duel.defenderWu}`,
+hp: battle.duel.defenderHp,
+spirit: battle.duel.defenderSpirit?? 0,
+last: battle.duel.lastDefenderMove,
+side: 'defender' as const,
+},
+] as const
+).map((f, i) => (
+<React.Fragment key={f.side}>
+{i === 1 && <div className="vs-badge">VS</div>}
+<div className={`duel-fighter ${f.side}`}>
+<GeneralAvatar
+generalId={f.gid}
+name={f.name}
+faction={battle.units.find((u) => u.generalId === f.gid)?.faction?? 'neutral'}
+primaryStat="wu"
+size={64}
+/>
+<strong>{f.name}</strong>
+<span>{f.stat}</span>
+<div className="duel-bar hp">
+<div style={{ width: `${f.hp}%`}} />
+<span>體力 {f.hp}/100</span>
+</div>
+<div className="duel-bar spirit">
+<div style={{ width: `${f.spirit}%`}} />
+<span>鬥志 {f.spirit}{f.spirit >= 50? '（必殺技就緒！）': ''}</span>
+</div>
+{f.last && <div className="duel-last-move">上一招：{DUEL_MOVE_LABEL[f.last]}</div>}
+</div>
+</React.Fragment>
+))}
+</div>
 
-              {!battle.duel.finished ? (
-                <div className="duel-moves">
-                  {(
-                    [
-                      ['heavy', '猛攻（高傷、怕防禦反擊）'],
-                      ['defend', '防禦（減傷60%並反擊猛攻）'],
-                      ['ultimate', '必殺（耗體20、破防1.6倍、怕猛攻打斷）'],
-                      ['trick', '暗器／拖刀計（HP<40%必中1.5倍，限1次）'],
-                    ] as [DuelMove, string][]
-                  ).map(([mv, desc]) => (
-                    <button
-                      key={mv}
-                      className="btn-secondary"
-                      disabled={
-                        (mv === 'ultimate' && battle.duel!.attackerStamina < 20) ||
-                        (mv === 'trick' &&
-                          (battle.duel!.attackerTrickUsed ||
-                            battle.duel!.attackerHp >= battle.duel!.attackerMaxHp * 0.4))
-                      }
-                      onClick={() => onUpdateBattle(resolveDuelRound(battle, mv))}
-                    >
-                      {desc}
-                    </button>
-                  ))}
-                </div>
-              ) : (
-                <button
-                  className="btn-primary"
-                  onClick={handleCloseDuel}
-                >
-                  結束單挑並返回戰場
-                </button>
-              )}
+{!battle.duel.finished? (
+<div className="duel-moves">
+{(
+[
+['smash', '🔨 重錘猛擊', '剋盾牌格擋'],
+['guard', '🛡️ 盾牌格擋', '剋反擊連段'],
+['counter', '⚡ 反擊連段', '剋重錘猛擊'],
+] as [DuelMove, string, string][]
+).map(([mv, label, desc]) => (
+<button
+key={mv}
+className="btn-secondary duel-move-btn"
+onClick={() => {
+playSound('battle');
+onUpdateBattle(resolveDuelRound(battle, mv));
+}}
+>
+{label}
+<small>{desc}</small>
+</button>
+))}
+<button
+className="btn-danger duel-move-btn"
+disabled={(battle.duel.attackerSpirit?? 0) < 50}
+title={
+(battle.duel.attackerSpirit?? 0) >= 50
+? '鬥志已滿，釋放必殺技！'
+: `鬥志 ${(battle.duel.attackerSpirit?? 0)}/50，還不能放必殺技`
+}
+onClick={() => {
+playSound('battle');
+onUpdateBattle(resolveDuelRound(battle, 'ultimate'));
+}}
+>
+🌟 必殺技「{duelUltimateName(battle.duel.attackerGeneralId ?? '', battle.duel.attackerName)}」
+<small>
+{(battle.duel.attackerSpirit?? 0) >= 50
+? '大傷害！'
+: `鬥志 ${battle.duel.attackerSpirit?? 0}/50`}
+</small>
+</button>
+</div>
+): (
+<button className="btn-primary" onClick={handleCloseDuel}>
+{battle.duel.winner === 'attacker'
+? '🏆 決鬥獲勝！返回戰場'
+: battle.duel.winner === 'defender'
+? '💥 決鬥落敗，返回戰場'
+: '🤝 平手，返回戰場'}
+</button>
+)}
 
-              <div className="log-list small">
-                {battle.duel.logs.map((l, idx) => (
-                  <div key={idx} className="log-line">
-                    {l}
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
-        )}
+<div className="log-list small">
+{battle.duel.logs.slice().reverse().map((l, idx) => (
+<div key={idx} className="log-line">
+{l}
+</div>
+))}
+</div>
+</div>
+</div>
+)}
+
+{/* 談判戰視窗 */}
+{battle.debate && (
+<div className="duel-overlay">
+<div className="duel-card debate-card battle-anim-duel">
+<h3>💬 談判戰（第 {battle.debate.round} / 5 回合）</h3>
+<div className="duel-rules">
+證據 ＞ 威脅 ＞ 承諾 ＞ 證據｜「揭穿」剋承諾與威脅、被證據剋｜贏了敵軍混亂 2 回合＋士氣 -25
+</div>
+<div className="duel-versus">
+{(
+[
+{
+name: battle.debate.attackerName,
+gid: battle.debate.attackerGeneralId,
+stat: `計謀 ${battle.debate.attackerZhi}／號召 ${battle.debate.attackerMei}`,
+points: battle.debate.attackerPoints,
+last: battle.debate.lastAttackerCard,
+side: 'attacker' as const,
+},
+{
+name: battle.debate.defenderName,
+gid: battle.debate.defenderGeneralId,
+stat: `計謀 ${battle.debate.defenderZhi}／號召 ${battle.debate.defenderMei}`,
+points: battle.debate.defenderPoints,
+last: battle.debate.lastDefenderCard,
+side: 'defender' as const,
+},
+] as const
+).map((f, i) => (
+<React.Fragment key={f.side}>
+{i === 1 && <div className="vs-badge">VS</div>}
+<div className={`duel-fighter ${f.side}`}>
+<GeneralAvatar
+generalId={f.gid}
+name={f.name}
+faction={battle.units.find((u) => u.generalId === f.gid)?.faction?? 'neutral'}
+primaryStat="zhi"
+size={64}
+/>
+<strong>{f.name}</strong>
+<span>{f.stat}</span>
+<div className="duel-bar points">
+<div style={{ width: `${f.points}%`}} />
+<span>論點 {f.points}/100</span>
+</div>
+{f.last && <div className="duel-last-move">上一張：「{DEBATE_CARD_LABEL[f.last]}」</div>}
+</div>
+</React.Fragment>
+))}
+</div>
+
+{!battle.debate.finished? (
+<div className="duel-moves debate-hand">
+{(
+[
+['evidence', '📜 證據', '剋威脅、揭穿'],
+['threat', '😤 威脅', '剋承諾'],
+['promise', '🤝 承諾', '剋證據'],
+['expose', '🔍 揭穿', '剋承諾、威脅'],
+] as [DebateCard, string, string][]
+).map(([card, label, desc]) => {
+const left = battle.debate!.attackerHand[card];
+return (
+<button
+key={card}
+className="btn-secondary duel-move-btn"
+disabled={left <= 0}
+title={left > 0? desc: '這張牌用完了'}
+onClick={() => {
+playSound('click');
+onUpdateBattle(resolveDebateRound(battle, card));
+}}
+>
+{label} ×{left}
+<small>{left > 0? desc: '已用完'}</small>
+</button>
+);
+})}
+</div>
+): (
+<button className="btn-primary" onClick={() => onUpdateBattle(closeDebateModal(battle))}>
+{battle.debate.winner === 'attacker'
+? '🏆 談判獲勝！返回戰場'
+: battle.debate.winner === 'defender'
+? '💥 談判落敗，返回戰場'
+: '🤝 平手，返回戰場'}
+</button>
+)}
+
+<div className="log-list small">
+{battle.debate.logs.slice().reverse().map((l, idx) => (
+<div key={idx} className="log-line">
+{l}
+</div>
+))}
+</div>
+</div>
+</div>
+)}
       </div>
     </div>
   );

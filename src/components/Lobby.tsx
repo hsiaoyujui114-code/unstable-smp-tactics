@@ -220,7 +220,7 @@ export const Lobby: React.FC<LobbyProps> = ({ onStartGame }) => {
             </p>
             <div className="hero-badges">
               <span>🗺 全地圖據點連線圖</span>
-              <span>♟ 8×8 野戰／10×10 正方形攻據點格</span>
+              <span>⬡ 六角格戰場・PvP決鬥・談判戰</span>
               <span>🔥 岩漿陷阱・Chunk Ban・隱形藥水・末影珍珠靜滯・TNT 大炮</span>
               <span>⚔️ 25 種 T1～T3 兵種與八種陣型</span>
             </div>
@@ -233,7 +233,7 @@ export const Lobby: React.FC<LobbyProps> = ({ onStartGame }) => {
               <div className="mode-card-tag">回合制・勢力對峙</div>
               <h2>快速遊戲模式</h2>
               <p>
-                每回合 3 點行動點精打細算：徵兵、屯食物、修據點、外交控制靜滯核心、戰略計謀與正方形棋盤戰術對決。本機單人對戰 2 AI；多人連線尚未開放。
+                每回合 3 點行動點精打細算：徵兵、屯食物、修據點、外交控制靜滯核心、戰略計謀與六角格戰場、PvP決鬥與談判戰。本機單人對戰 2 AI；多人連線尚未開放。
               </p>
               <div className="mode-card-cta">進入選勢力與挑領隊 →</div>
             </button>

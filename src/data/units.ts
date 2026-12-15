@@ -28,7 +28,7 @@ export const UNIT_DEFINITIONS: UnitDefinition[] = [
     move: 5,
     rangeMin: 1,
     rangeMax: 1,
-    traitDesc: '高機動、適合奇襲斷補給',
+    traitDesc: '飛行：無視地形消耗、可飛越水域，高機動奇襲',
   },
   {
     id: 't1_short_bow',
@@ -308,7 +308,7 @@ export const UNIT_DEFINITIONS: UnitDefinition[] = [
     move: 3,
     rangeMin: 1,
     rangeMax: 1,
-    traitDesc: '無視盾牌防禦、對機動隊傷害 +30%',
+    traitDesc: '攻擊擊退敵人 1 格（撞牆/撞人額外傷害）、無視部分防禦',
     antiCavBonus: 0.3,
     ignoreDefRatio: 0.25,
   },
@@ -440,15 +440,22 @@ export const TERRAIN_INFO: Record<
     name: '水域',
     defBonus: 0,
     baseMoveCost: 3,
-    desc: '船隊防+30%/移1｜非船隊攻-20%｜水攻/TNT 船',
+    desc: '只有船隊與飛行單位能進入｜船隊防+30%',
     color: '#1a3b5c',
   },
   wall: {
-    name: '據點圍牆／關門',
+    name: '黑曜石牆／據點圍牆',
     defBonus: 0.4,
     baseMoveCost: 99,
     desc: '防+40%｜守軍弓程+1｜破門直入',
     color: '#4a4a52',
+  },
+  fire: {
+    name: '火焰格',
+    defBonus: -0.1,
+    baseMoveCost: 2,
+    desc: 'TNT/火攻燒出的火焰：站在上面每回合損失 8% 兵力，幾回合後熄滅',
+    color: '#7c2d12',
   },
 };
 

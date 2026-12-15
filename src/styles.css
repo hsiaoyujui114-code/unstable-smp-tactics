@@ -2047,3 +2047,147 @@ input, select {
     repeating-linear-gradient(90deg, rgba(255,255,255,0.03) 0 2px, transparent 2px 32px),
     linear-gradient(160deg, #1a2b20 0%, #0d1f14 100%);
 }
+
+/* ===== 六角格戰場 / PvP決鬥 / 談判戰 ===== */
+.hex-board-wrap {
+  position: relative;
+  width: min(640px, 92vw, 72vh);
+  margin: 0 auto;
+}
+.hex-board { width: 100%; height: auto; display: block; }
+.hex-cell { cursor: pointer; }
+.hex-cell:hover polygon:first-child { filter: brightness(1.25); }
+.hex-token {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  width: 9.2%;
+  min-width: 44px;
+  border: 2px solid #fef3c7;
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  line-height: 1.15;
+  padding: 2px 1px;
+  cursor: pointer;
+  user-select: none;
+  box-shadow: 0 3px 8px rgba(0,0,0,0.55);
+  transition: left 0.45s ease, top 0.45s ease, opacity 0.2s ease;
+  z-index: 2;
+}
+.hex-token.side-defender { border-radius: 50% 50% 8px 8px; }
+.hex-token.acted { opacity: 0.55; filter: grayscale(0.6); }
+.hex-token.selected { outline: 3px solid #facc15; z-index: 3; }
+.hex-token.preview-target { outline: 3px solid #f97316; animation: hex-pulse 0.7s ease-in-out infinite alternate; }
+@keyframes hex-pulse { from { transform: translate(-50%,-50%) scale(1); } to { transform: translate(-50%,-50%) scale(1.12); } }
+.hex-token { overflow: hidden; }
+.hex-token .token-name { font-size: 10px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; font-weight: 800; color: #fff; text-shadow: 0 1px 2px #000; white-space: nowrap; }
+.hex-token .token-sub { font-size: 9px; color: #fef9c3; white-space: nowrap; }
+.token-troops-bar { width: 88%; height: 5px; background: rgba(0,0,0,0.6); border-radius: 3px; overflow: hidden; margin: 1px 0; }
+.token-troops-fill { height: 100%; background: linear-gradient(90deg, #22c55e, #a3e635); transition: width 0.4s ease; }
+.damage-floater {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  font-weight: 900;
+  font-size: 17px;
+  pointer-events: none;
+  z-index: 5;
+  text-shadow: 0 2px 3px #000;
+  animation: floater-rise 1.25s ease-out forwards;
+}
+.damage-floater.dmg { color: #f87171; }
+.damage-floater.heal { color: #4ade80; }
+@keyframes floater-rise {
+  0% { opacity: 0; margin-top: 6px; }
+  15% { opacity: 1; }
+  100% { opacity: 0; margin-top: -38px; }
+}
+.ai-acting-banner {
+  position: absolute;
+  top: 8px; left: 50%;
+  transform: translateX(-50%);
+  background: rgba(127,29,29,0.92);
+  color: #fff;
+  font-weight: 800;
+  padding: 6px 16px;
+  border-radius: 999px;
+  z-index: 6;
+  pointer-events: none;
+}
+.attack-preview-box {
+  margin-top: 8px;
+  padding: 10px;
+  border: 2px solid #f97316;
+  border-radius: 8px;
+  background: rgba(124,45,18,0.35);
+  color: #ffedd5;
+  font-size: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.duel-card { max-width: 680px; width: 100%; }
+.debate-card { border-color: #38bdf8; background: linear-gradient(160deg, #17293a 0%, #0e1a26 100%); }
+.duel-rules { text-align: center; color: #fde68a; font-size: 13px; margin: 6px 0 12px; }
+.duel-versus { display: flex; align-items: stretch; justify-content: space-between; gap: 10px; }
+.duel-fighter {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 12px 8px;
+  border-radius: 10px;
+  background: rgba(0,0,0,0.35);
+  color: #f5ebd6;
+  text-align: center;
+}
+.duel-fighter.attacker { border: 2px solid #3b82f6; }
+.duel-fighter.defender { border: 2px solid #ef4444; }
+.duel-fighter strong { font-size: 17px; }
+.duel-bar {
+  position: relative;
+  width: 100%;
+  height: 18px;
+  background: rgba(0,0,0,0.65);
+  border-radius: 5px;
+  overflow: hidden;
+}
+.duel-bar > div { height: 100%; transition: width 0.45s ease; }
+.duel-bar.hp > div { background: linear-gradient(90deg, #dc2626, #f87171); }
+.duel-bar.spirit > div { background: linear-gradient(90deg, #d97706, #fbbf24); }
+.duel-bar.points > div { background: linear-gradient(90deg, #0284c7, #38bdf8); }
+.duel-bar span {
+  position: absolute; inset: 0;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 11px; font-weight: 800; color: #fff; text-shadow: 0 1px 2px #000;
+}
+.duel-last-move { font-size: 12px; color: #fde68a; }
+.duel-move-btn { display: flex; flex-direction: column; gap: 2px; padding: 12px 8px; font-size: 15px; font-weight: 800; }
+.duel-move-btn small { font-weight: 400; font-size: 11px; opacity: 0.85; }
+.duel-moves { grid-template-columns: 1fr 1fr; }
+@media (max-width: 640px) {
+  .hex-token { min-width: 38px; }
+  .hex-token .token-name { font-size: 9px; }
+  .hex-token .token-sub { font-size: 8px; }
+  .duel-versus { gap: 6px; }
+  .duel-fighter strong { font-size: 14px; }
+  .duel-move-btn { font-size: 13px; padding: 10px 4px; }
+}
+
+@media (max-width: 760px) {
+  .battle-overlay { padding: 4px; }
+  .battle-modal { max-height: 98vh; }
+  .battle-header { flex-direction: column; align-items: stretch; gap: 6px; padding: 8px 10px; }
+  .battle-header h2 { font-size: 15px; }
+  .battle-meta { font-size: 11px; gap: 6px; }
+  .battle-header-actions { justify-content: flex-start; }
+  .battle-header-actions button { padding: 6px 10px; font-size: 12px; }
+  .battle-body { grid-template-columns: 1fr; grid-template-rows: auto 1fr; overflow-y: auto; }
+  .grid-panel { padding: 6px; justify-content: flex-start; overflow: visible; }
+  .hex-board-wrap { width: min(96vw, 560px); }
+  .battle-sidebar { border-left: none; border-top: 1px solid var(--border-gold); overflow-y: visible; }
+  .terrain-legend { font-size: 10px; }
+}

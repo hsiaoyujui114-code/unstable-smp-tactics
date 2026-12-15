@@ -7,6 +7,8 @@ import {
   BattleState,
   BattleUnit,
   DefensePreset,
+  DebateCard,
+  DebateState,
   DuelMove,
   DuelState,
   FactionId,
@@ -28,8 +30,18 @@ import {
   getReachableTiles,
   getUnitAttackRange,
   hasActiveBond,
-  manhattan,
 } from './combat';
+import {
+  DEBATE_CARD_LABEL,
+  DEBATE_HAND,
+  DUEL_MOVE_LABEL,
+  debateCardBeats,
+  duelMoveBeats,
+  duelUltimateName,
+  hexDistance,
+  knockbackTile,
+  type DebateCardKind,
+} from './hex';
 import { generateBattleTerrain } from '../utils/battleTerrain';
 
 export { generateBattleTerrain };
@@ -109,6 +121,8 @@ export function makeBattleUnit(
       noCounterTurns: 0,
       immuneControlUsed: false,
       diluUsed: false,
+      rootedTurns: 0,
+      woundedTurns: 0,
     },
     cooldowns: {},
     equippedStratagems: [...m.general.equippedStratagems],
@@ -186,7 +200,7 @@ export function createBattleState(params: {
   for (const u of units) {
     if (u.equipment.horse === 'zhuahuang') {
       for (const ally of units) {
-        if (ally.side === u.side && ally.id !== u.id && manhattan(u.x, u.y, ally.x, ally.y) <= 2) {
+        if (ally.side === u.side && ally.id !== u.id && hexDistance(u.x, u.y, ally.x, ally.y) <= 2) {
           ally.morale = Math.min(100, ally.morale + 10);
         }
       }
@@ -244,7 +258,7 @@ export function createBattleState(params: {
     isAutoAttacker: params.isAutoAttacker,
     originNodeId: params.originNodeId,
     logs: [
-      `【開戰】${params.node.name}（${isSiege ? '10×10 攻據點戰' : '8×8 野戰'}）`,
+      `【開戰】${params.node.name}（${isSiege ? '六角格攻據點戰' : '六角格野戰'}，${gridSize}×${gridSize}）`,
       ...(encirclementSides >= 2
         ? [
             `【圍攻】${encirclementSides} 面合圍！攻方傷害 ×${encirclementMult.toFixed(1)}，守軍士氣 -${5 * (encirclementSides - 1)}${encirclementSides >= 3 ? '，守軍無路可退' : ''}！`,
@@ -252,6 +266,9 @@ export function createBattleState(params: {
         : []),
     ],
     duel: null,
+    debate: null,
+    fireTurns: {},
+    turnLimit: 20,
     finished: false,
     winner: null,
     stratagemHitsByGeneral: {}, // #65：計謀命中計數（按施放角色 id），供雙軌升級任務軌計數
@@ -376,6 +393,24 @@ const SELF_STRATAGEM_IDS = new Set([
 ]);
 
 export function checkBattleFinished(state: BattleState): BattleState {
+  if (state.finished) return state;
+  // 攻下據點核心：攻據點戰破門後，攻方單位踏上最右欄（核心格）即奪下據點
+  const capturedCore =
+    state.isSiege &&
+    state.gateHp <= 0 &&
+    state.units.some((u) => u.side === 'attacker' && u.troops > 0 && u.x >= state.gridSize - 1);
+  // 回合上限：拖太久判守方勝
+  const turnLimitHit = state.turn > (state.turnLimit ?? 20);
+  if (capturedCore || turnLimitHit) {
+    const winner = capturedCore ? 'attacker' : 'defender';
+    const attackerLosses = state.units.filter((u) => u.side === 'attacker').reduce((sum, u) => sum + (u.maxTroops - Math.max(0, u.troops)), 0);
+    const defenderLosses = state.units.filter((u) => u.side === 'defender').reduce((sum, u) => sum + (u.maxTroops - Math.max(0, u.troops)), 0);
+    state.finished = true;
+    state.winner = winner;
+    state.summary = { attackerLosses, defenderLosses, capturedGeneralIds: [...(state.surrenderedGeneralIds || [])], goldLooted: winner === 'attacker' ? 200 : 100 };
+    state.logs.push(capturedCore ? `【攻下核心】攻方踏入 ${state.targetNodeName} 核心，奪下據點！` : `【回合上限】打滿 ${state.turnLimit ?? 20} 回合，守方成功拖住攻勢，守住 ${state.targetNodeName}。`);
+    return state;
+  }
   const atkAlive = state.units.some((u) => u.side === 'attacker' && u.troops > 0);
   const defAlive = state.units.some((u) => u.side === 'defender' && u.troops > 0);
   if (!atkAlive || !defAlive) {
@@ -434,7 +469,7 @@ export function moveBattleUnit(
   const reachable = getReachableTiles(state, unit);
   if (!reachable.has(`${tx},${ty}`)) return prev;
 
-  unit.movedTiles = manhattan(unit.x, unit.y, tx, ty);
+  unit.movedTiles = hexDistance(unit.x, unit.y, tx, ty);
   unit.x = tx;
   unit.y = ty;
   unit.moved = true;
@@ -442,7 +477,7 @@ export function moveBattleUnit(
   // Trigger adjacent enemy ambush (隱形藥水伏擊)
   for (const enemy of state.units) {
     if (enemy.side !== unit.side && enemy.troops > 0 && enemy.status.hidden) {
-      if (manhattan(unit.x, unit.y, enemy.x, enemy.y) <= 1) {
+      if (hexDistance(unit.x, unit.y, enemy.x, enemy.y) <= 1) {
         enemy.status.hidden = false;
         const mult =
           enemy.generalId === 'xiahouyuan' || enemy.generalId === 'jiangwei' ? 1.6 : 1.3;
@@ -460,7 +495,7 @@ export function moveBattleUnit(
   // Bagua formation check: enemy entering adjacent to bagua general 25% confuse
   for (const enemy of state.units) {
     if (enemy.side !== unit.side && enemy.troops > 0 && enemy.formation === 'bagua') {
-      if (manhattan(unit.x, unit.y, enemy.x, enemy.y) <= 1 && Math.random() < 0.25) {
+      if (hexDistance(unit.x, unit.y, enemy.x, enemy.y) <= 1 && Math.random() < 0.25) {
         if (unit.unitId === 't3_baier' && !unit.status.immuneControlUsed) {
           unit.status.immuneControlUsed = true;
           state.logs.push(`【Newtopia 守衛隊】${unit.generalName} 免疫Chunk Ban 迷陣致盲藥水！`);
@@ -527,7 +562,7 @@ export function attackBattleUnit(
   if (!atk || !def || atk.acted || atk.troops <= 0 || def.troops <= 0) return prev;
   if (atk.side !== state.activeSide || atk.side === def.side) return prev;
 
-  const dist = manhattan(atk.x, atk.y, def.x, def.y);
+  const dist = hexDistance(atk.x, atk.y, def.x, def.y);
   const range = getUnitAttackRange(atk, state.terrain[atk.y][atk.x]);
   if (dist < range.min || dist > range.max) return prev;
 
@@ -562,31 +597,30 @@ export function attackBattleUnit(
     state.logs.push(`【盾牌擋箭回收】${def.generalName} 回收箭矢轉化 +${gain} 兵力！`);
   }
 
-  // 隱形刺客 knockback + morale -10
-  if (atk.unitId === 't3_hubao' && def.troops > 0) {
-    changeMorale(def, -10, state.units);
-    const dx = Math.sign(def.x - atk.x);
-    const dy = Math.sign(def.y - atk.y);
-    const nx = def.x + dx;
-    const ny = def.y + dy;
-    if (
-      nx >= 0 &&
-      ny >= 0 &&
-      nx < state.gridSize &&
-      ny < state.gridSize &&
-      state.terrain[ny][nx] !== 'wall' &&
-      !state.units.some((u) => u.troops > 0 && u.x === nx && u.y === ny)
-    ) {
-      def.x = nx;
-      def.y = ny;
-      state.logs.push(`【隱形刺客】衝鋒擊退 ${def.generalName} 並降士氣 10！`);
+  // 擊退：重錘戰士（t3_xiandeng）與隱形刺客（t3_hubao）攻擊把敵人打飛 1 格；
+  // 落點被牆／單位／邊界擋住就撞出額外傷害（撞牆傷害）。
+  if ((atk.unitId === 't3_xiandeng' || atk.unitId === 't3_hubao') && def.troops > 0 && dist === 1) {
+    if (atk.unitId === 't3_hubao') changeMorale(def, -10, state.units);
+    const dest = knockbackTile(atk, def);
+    const blocked =
+      !dest ||
+      dest.x < 0 || dest.y < 0 || dest.x >= state.gridSize || dest.y >= state.gridSize ||
+      state.terrain[dest.y][dest.x] === 'wall' ||
+      state.units.some((u) => u.troops > 0 && u.id !== def.id && u.x === dest.x && u.y === dest.y);
+    if (dest && !blocked) {
+      def.x = dest.x;
+      def.y = dest.y;
+      state.logs.push(`【擊退】${atk.generalName} 把 ${def.generalName} 打飛 1 格！`);
+    } else {
+      const crash = applyTroopDamage(def, Math.max(50, Math.round(totalDmg * 0.3)), state.logs);
+      state.logs.push(`【撞牆】${def.generalName} 被擊退撞上障礙，額外損失 ${crash} 兵！`);
     }
   }
 
   // 帝國邊境鐵騎 aura morale -12
   if (atk.unitId === 't3_xiliang') {
     for (const e of state.units) {
-      if (e.side !== atk.side && e.troops > 0 && manhattan(e.x, e.y, def.x, def.y) <= 1) {
+      if (e.side !== atk.side && e.troops > 0 && hexDistance(e.x, e.y, def.x, def.y) <= 1) {
         changeMorale(e, -12, state.units);
       }
     }
@@ -600,7 +634,7 @@ export function attackBattleUnit(
         other.id !== def.id &&
         other.side !== atk.side &&
         other.troops > 0 &&
-        manhattan(other.x, other.y, def.x, def.y) === 1
+        hexDistance(other.x, other.y, def.x, def.y) === 1
       ) {
         const splashDealt = applyTroopDamage(other, splashDmg, state.logs);
         state.logs.push(`【濺射】波及 ${other.generalName} 造成 ${splashDealt} 傷害！`);
@@ -614,7 +648,7 @@ export function attackBattleUnit(
   // Counter-attack if defender survived, in range, not confused, not noCounter
   if (def.troops > 0 && def.status.confusedTurns === 0 && def.status.noCounterTurns === 0) {
     const defRange = getUnitAttackRange(def, state.terrain[def.y][def.x]);
-    const counterDist = manhattan(atk.x, atk.y, def.x, def.y);
+    const counterDist = hexDistance(atk.x, atk.y, def.x, def.y);
     if (counterDist >= defRange.min && counterDist <= defRange.max) {
       const { damage: cDmg } = calculatePhysicalDamage(state, def, atk, 0);
       const reduced = Math.round(cDmg * 0.65);
@@ -864,7 +898,7 @@ export function castBattleStratagem(
     state.logs.push(`【${sDef.name}】目標無效：需指定射程 ${sDef.range} 格內的敵軍。`);
     return state;
   }
-  const targetDist = manhattan(caster.x, caster.y, target.x, target.y);
+  const targetDist = hexDistance(caster.x, caster.y, target.x, target.y);
   if (targetDist > sDef.range) {
     state.logs.push(`【${sDef.name}】目標超出射程（距離 ${targetDist} 格，射程 ${sDef.range} 格）。`);
     return state;
@@ -879,7 +913,7 @@ export function castBattleStratagem(
   // 埋伏專家／無人據點疑兵／火攻專家的發動條件在扣費前檢查（條件不符不扣體力、不進冷卻）
   if (stratagemId === 'ten_ambush') {
     const surrounders = state.units.filter(
-      (u) => u.side === caster.side && u.troops > 0 && manhattan(u.x, u.y, target.x, target.y) <= 2
+      (u) => u.side === caster.side && u.troops > 0 && hexDistance(u.x, u.y, target.x, target.y) <= 2
     ).length;
     const req = caster.generalId === 'chengyu' || caster.generalId === 'simayi' ? 2 : 3;
     if (surrounders < req) {
@@ -947,7 +981,7 @@ export function castBattleStratagem(
   if (stratagemId === 'taunt') {
     const targets =
       caster.generalId === 'zhangfei'
-        ? state.units.filter((u) => u.side !== caster.side && u.troops > 0 && manhattan(u.x, u.y, target.x, target.y) <= 1)
+        ? state.units.filter((u) => u.side !== caster.side && u.troops > 0 && hexDistance(u.x, u.y, target.x, target.y) <= 1)
         : [target];
     for (const t of targets) {
       if (t.unitId === 't3_baier' && !t.status.immuneControlUsed) {
@@ -966,16 +1000,17 @@ export function castBattleStratagem(
       state.logs.push(`【挑釁喊話】${humanTargets.map((t) => t.generalName).join('、')} 被挑釁喊話，必須優先攻擊 ${caster.generalName}！`);
     }
   } else if (stratagemId === 'slow') {
+    target.status.rootedTurns = Math.max(target.status.rootedTurns ?? 0, 2);
     target.status.slowedTurns = 2;
     if (caster.generalId === 'haozhao') changeMorale(target, -15, state.units);
-    state.logs.push(`【蜘蛛網陷阱】${target.generalName} 移速減半 2 回合！`);
+    state.logs.push(`【蜘蛛網陷阱】${target.generalName} 被蜘蛛網黏住，2 回合不能移動！`);
   } else if (stratagemId === 'fire') {
     const isMaster = ['zhouyu', 'luxun', 'huangyueying'].includes(caster.generalId);
     const windSpread = state.weather === 'wind' || state.eastWindTurns > 0;
     const hitList = new Set<BattleUnit>([target]);
     if (isMaster || windSpread) {
       for (const u of state.units) {
-        if (u.side !== caster.side && u.troops > 0 && manhattan(u.x, u.y, target.x, target.y) <= (state.eastWindTurns > 0 ? 2 : 1)) {
+        if (u.side !== caster.side && u.troops > 0 && hexDistance(u.x, u.y, target.x, target.y) <= (state.eastWindTurns > 0 ? 2 : 1)) {
           hitList.add(u);
         }
       }
@@ -1000,14 +1035,24 @@ export function castBattleStratagem(
       const dealt = applyTroopDamage(t, dmg, state.logs);
       t.status.burnTurns = Math.max(t.status.burnTurns, isMaster ? 3 : 2);
       state.logs.push(`【火攻】${t.generalName} 遭烈火焚燒，損失 ${dealt} 兵並持續灼燒！`);
+      // TNT/火攻點燃地面：目標格變火焰格 2 回合，站在上面每回合扣血
+      if (state.terrain[t.y][t.x] !== 'wall' && state.terrain[t.y][t.x] !== 'water') {
+        state.terrain[t.y][t.x] = 'fire';
+        state.fireTurns = { ...(state.fireTurns ?? {}), [`${t.x},${t.y}`]: 2 };
+      }
     }
+    state.logs.push(`【火焰格】地面被點燃，站在火焰上每回合損失 8% 兵力！`);
   } else if (stratagemId === 'rockfall') {
     // 落石：signatureDesc「Newtopia 守衛指揮／鑽石階潛入指揮／聯軍書記官：無視目標 30% 防禦」——只有專屬角色無視 30% 防禦（#75 折算時傳入）
     const ignoreDef = ['wangping', 'dengai', 'masu'].includes(caster.generalId) ? 0.3 : 0;
     const dmg = Math.round(((240 + cStats.zhi * 4.2) * 10) * 1.3 * stratagemDefenseFactor(state, target, ignoreDef));
     const dealt = applyTroopDamage(target, dmg, state.logs);
     if (Math.random() < 0.4) target.status.confusedTurns = 1;
-    state.logs.push(`【落石】巨石轟擊 ${target.generalName} 造成 ${dealt} 傷害！`);
+    if (state.terrain[target.y][target.x] !== 'wall' && state.terrain[target.y][target.x] !== 'water') {
+      state.terrain[target.y][target.x] = 'fire';
+      state.fireTurns = { ...(state.fireTurns ?? {}), [`${target.x},${target.y}`]: 2 };
+    }
+    state.logs.push(`【TNT 轟炸】TNT 炸開 ${target.generalName} 造成 ${dealt} 傷害，地面變火焰格！`);
   } else if (stratagemId === 'confuse') {
     if (target.unitId === 't3_baier' && !target.status.immuneControlUsed) {
       target.status.immuneControlUsed = true;
@@ -1021,7 +1066,7 @@ export function castBattleStratagem(
   } else if (stratagemId === 'false_report') {
     const targets =
       caster.generalId === 'xunyu'
-        ? state.units.filter((u) => u.side !== caster.side && u.troops > 0 && manhattan(u.x, u.y, target.x, target.y) <= 1).slice(0, 2)
+        ? state.units.filter((u) => u.side !== caster.side && u.troops > 0 && hexDistance(u.x, u.y, target.x, target.y) <= 1).slice(0, 2)
         : [target];
     for (const t of targets) {
       const dx = Math.sign(t.x - caster.x) || (t.side === 'defender' ? 1 : -1);
@@ -1062,7 +1107,7 @@ export function castBattleStratagem(
   } else if (stratagemId === 'chain') {
     const cap = caster.generalId === 'pangtong' ? 5 : 4;
     const targets = state.units
-      .filter((u) => u.side !== caster.side && u.troops > 0 && manhattan(u.x, u.y, target.x, target.y) <= 2)
+      .filter((u) => u.side !== caster.side && u.troops > 0 && hexDistance(u.x, u.y, target.x, target.y) <= 2)
       .slice(0, cap);
     for (const t of targets) {
       t.status.chainedTurns = 2;
@@ -1074,7 +1119,7 @@ export function castBattleStratagem(
     state.logs.push(`【黑曜石封牆】鎖住 ${targets.map((t) => t.generalName).join('、')} 2 回合，火攻將 100% 連鎖！`);
   } else if (stratagemId === 'sow_discord') {
     const neighbor = state.units.find(
-      (u) => u.side === target.side && u.id !== target.id && u.troops > 0 && manhattan(u.x, u.y, target.x, target.y) <= 2
+      (u) => u.side === target.side && u.id !== target.id && u.troops > 0 && hexDistance(u.x, u.y, target.x, target.y) <= 2
     );
     if (neighbor) {
       const { damage } = calculatePhysicalDamage(state, target, neighbor, 0);
@@ -1110,7 +1155,7 @@ export function castBattleStratagem(
   } else if (stratagemId === 'arrow_rain') {
     const isSig = ['huangzhong', 'taishici', 'xiahouyuan'].includes(caster.generalId);
     const hitTargets = state.units.filter(
-      (u) => u.side !== caster.side && u.troops > 0 && manhattan(u.x, u.y, target.x, target.y) <= 1
+      (u) => u.side !== caster.side && u.troops > 0 && hexDistance(u.x, u.y, target.x, target.y) <= 1
     );
     for (const t of hitTargets) {
       const base = calculatePhysicalDamage(state, caster, t, 0).damage;
@@ -1121,7 +1166,7 @@ export function castBattleStratagem(
   } else if (stratagemId === 'poison_mist') {
     const isSig = ['menghuo', 'zhurong', 'jiaxu'].includes(caster.generalId);
     const hitTargets = isSig
-      ? state.units.filter((u) => u.side !== caster.side && u.troops > 0 && manhattan(u.x, u.y, target.x, target.y) <= 1)
+      ? state.units.filter((u) => u.side !== caster.side && u.troops > 0 && hexDistance(u.x, u.y, target.x, target.y) <= 1)
       : [target];
     for (const t of hitTargets) {
       const dmg = Math.round(((200 + cStats.zhi * 4.0) * 10) * (isSig ? 1.2 : 1.0) * stratagemDefenseFactor(state, t));
@@ -1166,7 +1211,7 @@ export function castBattleStratagem(
   } else if (stratagemId === 'fire_camps') {
     const isSig = caster.generalId === 'luxun' || caster.generalId === 'zhouyu';
     const hitTargets = state.units.filter(
-      (u) => u.side !== caster.side && u.troops > 0 && manhattan(u.x, u.y, target.x, target.y) <= 2
+      (u) => u.side !== caster.side && u.troops > 0 && hexDistance(u.x, u.y, target.x, target.y) <= 2
     );
     for (const t of hitTargets) {
       const tDef = UNIT_MAP[t.unitId];
@@ -1201,7 +1246,7 @@ export function castBattleStratagem(
   } else if (stratagemId === 'eight_gates') {
     const isSig = ['caoren', 'xushu', 'zhugeliang'].includes(caster.generalId);
     const hitTargets = state.units.filter(
-      (u) => u.side !== caster.side && u.troops > 0 && manhattan(u.x, u.y, target.x, target.y) <= 1
+      (u) => u.side !== caster.side && u.troops > 0 && hexDistance(u.x, u.y, target.x, target.y) <= 1
     );
     for (const t of hitTargets) {
       const dmg = Math.round(((210 + cStats.zhi * 3.8) * 10) * 1.1 * stratagemDefenseFactor(state, t));
@@ -1215,7 +1260,7 @@ export function castBattleStratagem(
     const isSig = caster.generalId === 'zhangjiao' || caster.generalId === 'zhugeliang';
     const rainMult = isSig && state.weather === 'rain' ? 1.4 : 1.0;
     const hitTargets = state.units.filter(
-      (u) => u.side !== caster.side && u.troops > 0 && manhattan(u.x, u.y, target.x, target.y) <= 1
+      (u) => u.side !== caster.side && u.troops > 0 && hexDistance(u.x, u.y, target.x, target.y) <= 1
     );
     for (const t of hitTargets) {
       const dmg = Math.round(((270 + cStats.zhi * 5.0) * 10) * 1.5 * rainMult * stratagemDefenseFactor(state, t));
@@ -1223,7 +1268,7 @@ export function castBattleStratagem(
       changeMorale(t, -15, state.units);
       if (Math.random() < 0.5) t.status.confusedTurns = 1;
     }
-    state.logs.push(`【呼風喚雷】天雷轟落，重創 ${hitTargets.map((t) => t.generalName).join('、')}！`);
+    state.logs.push(`【閃電三叉戟】雷電轟落，重創 ${hitTargets.map((t) => t.generalName).join('、')}！`);
   } else if (stratagemId === 'siege_starve') {
     // 圍城斷補給：攻據點戰全體守軍體力 −20、士氣 −12（鑽石階副首領／Wifies：士氣額外 −8）
     const extraMorale = ['simayi', 'zhugeliang'].includes(caster.generalId) ? 8 : 0;
@@ -1308,221 +1353,334 @@ export function switchUnitFormation(prev: BattleState, unitId: string, formation
   return state;
 }
 
-// ===== 5-ROUND DUEL =====
+// ===== PvP 決鬥（單挑）：5 回合出招相剋 =====
+// 重錘猛擊 ＞ 盾牌格擋 ＞ 反擊連段 ＞ 重錘猛擊；鬥志 >= 50 可放專屬必殺技。
+// 贏家讓敵軍大損兵力（30%）＋敵領隊負傷 3 回合；輸家自己受損；平手雙方小損。
 export function startBattleDuel(prev: BattleState, attackerId: string, defenderId: string): BattleState {
-  const state: BattleState = structuredClone(prev);
-  const atk = state.units.find((u) => u.id === attackerId);
-  const def = state.units.find((u) => u.id === defenderId);
-  if (!atk || !def || atk.acted || manhattan(atk.x, atk.y, def.x, def.y) !== 1) return prev;
-  // 單挑只能由行動方對相鄰敵軍發起，雙方須存活，且場上無進行中的單挑
-  if (atk.side === def.side || atk.troops <= 0 || def.troops <= 0) return prev;
-  if (atk.side !== state.activeSide) return prev;
-  if (state.duel) return prev;
+const state: BattleState = structuredClone(prev);
+const atk = state.units.find((u) => u.id === attackerId);
+const def = state.units.find((u) => u.id === defenderId);
+if (!atk ||!def || atk.acted || hexDistance(atk.x, atk.y, def.x, def.y)!== 1) return prev;
+if (atk.side === def.side || atk.troops <= 0 || def.troops <= 0) return prev;
+if (atk.side!== state.activeSide) return prev;
+if (state.duel || state.debate) return prev;
 
-  // Check if auto-defender refuses duel
-  if (def.side === 'defender' && state.isAutoDefender && !state.defenderAllowDuel) {
-    for (const u of state.units) {
-      if (u.side === def.side && u.troops > 0) changeMorale(u, -8, state.units);
-    }
-    atk.acted = true;
-    state.logs.push(`【拒戰】${def.generalName} 依駐防預案一律拒戰，守軍全體士氣 -8！`);
-    return state;
-  }
+// 駐防預案拒戰
+if (def.side === 'defender' && state.isAutoDefender &&!state.defenderAllowDuel) {
+for (const u of state.units) {
+if (u.side === def.side && u.troops > 0) changeMorale(u, -8, state.units);
+}
+atk.acted = true;
+state.logs.push(`${def.generalName} 依駐防預案拒絕 PvP 決鬥，守軍全體士氣 -8！`);
+return state;
+}
 
-  const atkWu = getEffectiveStats(atk, state.units).wu;
-  const defWu = getEffectiveStats(def, state.units).wu;
-  atk.stamina = Math.max(0, atk.stamina - 15);
-  def.stamina = Math.max(0, def.stamina - 15);
+const atkWu = getEffectiveStats(atk, state.units).wu;
+const defWu = getEffectiveStats(def, state.units).wu;
+atk.stamina = Math.max(0, atk.stamina - 10);
+def.stamina = Math.max(0, def.stamina - 10);
 
-  const duel: DuelState = {
-    attackerUnitId: atk.id,
-    defenderUnitId: def.id,
-    attackerName: atk.generalName,
-    defenderName: def.generalName,
-    attackerWu: atkWu,
-    defenderWu: defWu,
-    attackerHp: 100 + atkWu * 2,
-    attackerMaxHp: 100 + atkWu * 2,
-    defenderHp: 100 + defWu * 2,
-    defenderMaxHp: 100 + defWu * 2,
-    attackerStamina: atk.stamina,
-    defenderStamina: def.stamina,
-    attackerTrickUsed: false,
-    defenderTrickUsed: false,
-    attackerHasQinglong: atk.equipment.weapon === 'qinglong',
-    defenderHasQinglong: def.equipment.weapon === 'qinglong',
-    round: 1,
-    logs: [`【單挑開始】${atk.generalName}(武${atkWu}) VS ${def.generalName}(武${defWu})！`],
-    finished: false,
-    winner: null,
-  };
-  state.duel = duel;
-  atk.acted = true;
-  return state;
+const duel: DuelState = {
+attackerUnitId: atk.id,
+defenderUnitId: def.id,
+attackerName: atk.generalName,
+defenderName: def.generalName,
+attackerGeneralId: atk.generalId,
+defenderGeneralId: def.generalId,
+attackerWu: atkWu,
+defenderWu: defWu,
+attackerHp: 100,
+attackerMaxHp: 100,
+defenderHp: 100,
+defenderMaxHp: 100,
+attackerStamina: atk.stamina,
+defenderStamina: def.stamina,
+// PvP 高的一方開局鬥志較高
+attackerSpirit: Math.max(0, Math.min(40, 20 + (atkWu - defWu) / 2)),
+defenderSpirit: Math.max(0, Math.min(40, 20 + (defWu - atkWu) / 2)),
+lastAttackerMove: null,
+lastDefenderMove: null,
+round: 1,
+logs: [`「PvP決鬥開始」${atk.generalName}（PvP ${atkWu}）VS ${def.generalName}（PvP ${defWu}）！重錘猛擊＞盾牌格擋＞反擊連段＞重錘猛擊，鬥志滿 50 放必殺技！`],
+finished: false,
+winner: null,
+};
+state.duel = duel;
+atk.acted = true;
+state.logs.push(`「PvP決鬥」${atk.generalName} 向 ${def.generalName} 發起單挑！`);
+return state;
+}
+
+function pickAiDuelMove(d: DuelState): DuelMove {
+if ((d.defenderSpirit?? 0) >= 50 && Math.random() < 0.8) return 'ultimate';
+// AI 會猜玩家上一招並出剋制招（35%），其餘隨機
+const counterOf: Record<string, DuelMove> = { smash: 'counter', guard: 'smash', counter: 'guard'};
+if (d.lastAttackerMove && counterOf[d.lastAttackerMove] && Math.random() < 0.35) {
+return counterOf[d.lastAttackerMove];
+}
+const moves: DuelMove[] = ['smash', 'guard', 'counter'];
+return moves[Math.floor(Math.random() * moves.length)];
 }
 
 export function resolveDuelRound(prev: BattleState, playerMove: DuelMove): BattleState {
-  const state: BattleState = structuredClone(prev);
-  const d = state.duel;
-  if (!d || d.finished) return prev;
+const state: BattleState = structuredClone(prev);
+const d = state.duel;
+if (!d || d.finished) return prev;
 
-  // AI picks move
-  const aiMoves: DuelMove[] = ['heavy', 'defend'];
-  if (d.defenderStamina >= 20) aiMoves.push('ultimate');
-  if (!d.defenderTrickUsed && d.defenderHp < d.defenderMaxHp * 0.4) aiMoves.push('trick');
-  const aiMove = aiMoves[Math.floor(Math.random() * aiMoves.length)];
+let aMove = playerMove;
+if (aMove === 'ultimate' && (d.attackerSpirit?? 0) < 50) aMove = 'smash';
+const aiMove = pickAiDuelMove(d);
 
-  let aMove = playerMove;
-  if (aMove === 'ultimate' && d.attackerStamina < 20) aMove = 'heavy';
-  if (aMove === 'trick' && (d.attackerTrickUsed || d.attackerHp >= d.attackerMaxHp * 0.4)) aMove = 'heavy';
+const baseA = 12 + d.attackerWu * 0.06 + Math.max(0, d.attackerWu - d.defenderWu) * 0.15;
+const baseD = 12 + d.defenderWu * 0.06 + Math.max(0, d.defenderWu - d.attackerWu) * 0.15;
 
-  const baseA = Math.round(28 + d.attackerWu * 0.55);
-  const baseD = Math.round(28 + d.defenderWu * 0.55);
+let dmgToD = 0;
+let dmgToA = 0;
+let note = '';
 
-  let dmgToD = 0;
-  let dmgToA = 0;
+if (aMove === 'ultimate' && aiMove === 'ultimate') {
+dmgToD = Math.round(baseA * 1.6);
+dmgToA = Math.round(baseD * 1.6);
+note = '雙方必殺技對撞！';
+} else if (aMove === 'ultimate') {
+dmgToD = Math.round(baseA * 2.1);
+note = `${d.attackerName} 使出必殺技「${duelUltimateName(d.attackerGeneralId ?? '', d.attackerName)}」！`;
+} else if (aiMove === 'ultimate') {
+dmgToA = Math.round(baseD * 2.1);
+note = `${d.defenderName} 使出必殺技「${duelUltimateName(d.defenderGeneralId ?? '', d.defenderName)}」！`;
+} else if (duelMoveBeats(aMove, aiMove)) {
+dmgToD = Math.round(baseA * 1.5);
+note = `「${DUEL_MOVE_LABEL[aMove]}」剋「${DUEL_MOVE_LABEL[aiMove]}」！`;
+} else if (duelMoveBeats(aiMove, aMove)) {
+dmgToA = Math.round(baseD * 1.5);
+note = `「${DUEL_MOVE_LABEL[aiMove]}」剋「${DUEL_MOVE_LABEL[aMove]}」！`;
+} else {
+dmgToD = Math.round(baseA * 0.55);
+dmgToA = Math.round(baseD * 0.55);
+note = '同招相撞，雙方都受傷！';
+}
 
-  if (aMove === 'ultimate') d.attackerStamina = Math.max(0, d.attackerStamina - 20);
-  if (aiMove === 'ultimate') d.defenderStamina = Math.max(0, d.defenderStamina - 20);
-  if (aMove === 'trick') d.attackerTrickUsed = true;
-  if (aiMove === 'trick') d.defenderTrickUsed = true;
+// 鬥志：出招 +12、挨打 +10、打中人 +8；放必殺歸零
+d.attackerSpirit = aMove === 'ultimate'? 0: Math.min(100, (d.attackerSpirit?? 0) + 12 + (dmgToA > 0? 10: 0) + (dmgToD > 0? 8: 0));
+d.defenderSpirit = aiMove === 'ultimate'? 0: Math.min(100, (d.defenderSpirit?? 0) + 12 + (dmgToD > 0? 10: 0) + (dmgToA > 0? 8: 0));
 
-  // RPS resolution
-  if (aMove === 'trick') {
-    dmgToD = Math.round(baseA * 1.5);
-  } else if (aMove === 'heavy') {
-    if (aiMove === 'defend') {
-      dmgToD = Math.round(baseA * 0.4);
-      dmgToA += Math.round(baseD * 0.65); // counter
-    } else {
-      dmgToD = Math.round(baseA * 1.15);
-    }
-  } else if (aMove === 'ultimate') {
-    if (aiMove === 'heavy') {
-      dmgToD = 0; // interrupted!
-    } else {
-      dmgToD = Math.round(baseA * 1.6);
-    }
-  }
+d.defenderHp = Math.max(0, d.defenderHp - dmgToD);
+d.attackerHp = Math.max(0, d.attackerHp - dmgToA);
+d.lastAttackerMove = aMove;
+d.lastDefenderMove = aiMove;
+d.logs.push(
+`第 ${d.round} 回合：${d.attackerName}「${DUEL_MOVE_LABEL[aMove]}」vs ${d.defenderName}「${DUEL_MOVE_LABEL[aiMove]}」${note} ${d.defenderName} -${dmgToD}、${d.attackerName} -${dmgToA}（體力 ${d.attackerHp}: ${d.defenderHp}）`
+);
 
-  if (aiMove === 'trick') {
-    dmgToA += Math.round(baseD * 1.5);
-  } else if (aiMove === 'heavy') {
-    if (aMove === 'defend') {
-      dmgToA += Math.round(baseD * 0.4);
-      dmgToD += Math.round(baseA * 0.65);
-    } else {
-      dmgToA += Math.round(baseD * 1.15);
-    }
-  } else if (aiMove === 'ultimate') {
-    if (aMove === 'heavy') {
-      dmgToA += 0;
-    } else {
-      dmgToA += Math.round(baseD * 1.6);
-    }
-  }
+if (d.defenderHp <= 0 || d.attackerHp <= 0 || d.round >= 5) {
+d.finished = true;
+if (d.defenderHp <= 0 && d.attackerHp > 0) d.winner = 'attacker';
+else if (d.attackerHp <= 0 && d.defenderHp > 0) d.winner = 'defender';
+else if (d.attackerHp > d.defenderHp) d.winner = 'attacker';
+else if (d.defenderHp > d.attackerHp) d.winner = 'defender';
+else d.winner = 'draw';
+settleDuel(state, d);
+} else {
+d.round += 1;
+}
+return checkBattleFinished(state);
+}
 
-  // 防禦對必殺／暗器減傷 30%（0.7 倍，#49）；重攻對防禦的 0.4 倍已在上方算過，維持不變
-  if (aMove === 'defend' && (aiMove === 'ultimate' || aiMove === 'trick')) {
-    dmgToA = Math.round(dmgToA * 0.7);
-  }
-  if (aiMove === 'defend' && (aMove === 'ultimate' || aMove === 'trick')) {
-    dmgToD = Math.round(dmgToD * 0.7);
-  }
-
-  // 獄髓劍 first hit crit
-  if (d.round === 1 && d.attackerHasQinglong && dmgToD > 0) dmgToD = Math.round(dmgToD * 1.4);
-  if (d.round === 1 && d.defenderHasQinglong && dmgToA > 0) dmgToA = Math.round(dmgToA * 1.4);
-
-  d.defenderHp = Math.max(0, d.defenderHp - dmgToD);
-  d.attackerHp = Math.max(0, d.attackerHp - dmgToA);
-
-  const label: Record<DuelMove, string> = {
-    heavy: '猛攻',
-    defend: '防禦',
-    ultimate: '必殺',
-    trick: '暗器/拖刀計',
-  };
-  d.logs.push(
-    `第 ${d.round} 回合：${d.attackerName}[${label[aMove]}] vs ${d.defenderName}[${label[aiMove]}] → 敵受 ${dmgToD} 傷、我受 ${dmgToA} 傷`
-  );
-
-  if (d.defenderHp <= 0 || d.attackerHp <= 0 || d.round >= 5) {
-    d.finished = true;
-    if (d.defenderHp <= 0 && d.attackerHp > 0) d.winner = 'attacker';
-    else if (d.attackerHp <= 0 && d.defenderHp > 0) d.winner = 'defender';
-    else if (d.attackerHp > d.defenderHp) d.winner = 'attacker';
-    else if (d.defenderHp > d.attackerHp) d.winner = 'defender';
-    else d.winner = 'draw';
-
-    const atkUnit = state.units.find((u) => u.id === d.attackerUnitId);
-    const defUnit = state.units.find((u) => u.id === d.defenderUnitId);
-    if (d.winner === 'attacker' && atkUnit && defUnit) {
-      d.logs.push(`【單挑勝】${d.attackerName} 擊敗對手！我軍士氣+20，敵軍士氣-30！`);
-      // 單挑勝直接記在引擎（結算時由 App 寫入任務）：舊寫法只靠關閉視窗回報，
-      // 戰鬥因單挑傷害結束、玩家先點「確認戰果」時視窗回報走不到，勝場就丟了
-      state.duelWinsByGeneral[atkUnit.generalId] =
-        (state.duelWinsByGeneral[atkUnit.generalId] || 0) + 1;
-      for (const u of state.units) {
-        if (u.side === atkUnit.side) changeMorale(u, 20, state.units);
-        else changeMorale(u, -30, state.units);
-      }
-      defUnit.stamina = 0;
-      atkUnit.stamina = Math.max(0, d.attackerStamina); // 勝者把單挑剩餘體力帶回戰場
-      applyTroopDamage(defUnit, Math.round(defUnit.troops * 0.25), state.logs);
-    } else if (d.winner === 'defender' && atkUnit && defUnit) {
-      d.logs.push(`【單挑敗】${d.defenderName} 勝出！我軍士氣-30，敵軍士氣+20！`);
-      state.duelWinsByGeneral[defUnit.generalId] =
-        (state.duelWinsByGeneral[defUnit.generalId] || 0) + 1;
-      for (const u of state.units) {
-        if (u.side === defUnit.side) changeMorale(u, 20, state.units);
-        else changeMorale(u, -30, state.units);
-      }
-      atkUnit.stamina = 0;
-      defUnit.stamina = Math.max(0, d.defenderStamina); // 勝者把單挑剩餘體力帶回戰場
-      applyTroopDamage(atkUnit, Math.round(atkUnit.troops * 0.25), state.logs);
-    } else {
-      // 平手：雙方把單挑剩餘體力帶回戰場
-      if (atkUnit) atkUnit.stamina = Math.max(0, d.attackerStamina);
-      if (defUnit) defUnit.stamina = Math.max(0, d.defenderStamina);
-      if (d.attackerHp <= 0 && d.defenderHp <= 0) {
-        d.logs.push(`【平手】第 ${d.round} 回合同歸於盡！`);
-      } else {
-        d.logs.push(`【平手】大戰 ${d.round} 回合不分勝負。`);
-      }
-    }
-    state.logs.push(d.logs[d.logs.length - 1]);
-  } else {
-    d.round += 1;
-  }
-
-  return checkBattleFinished(state);
+function settleDuel(state: BattleState, d: DuelState): void {
+const atkUnit = state.units.find((u) => u.id === d.attackerUnitId);
+const defUnit = state.units.find((u) => u.id === d.defenderUnitId);
+if (!atkUnit ||!defUnit) return;
+if (d.winner === 'attacker') {
+const dealt = applyTroopDamage(defUnit, Math.round(defUnit.troops * 0.3), state.logs);
+defUnit.status.woundedTurns = Math.max(defUnit.status.woundedTurns?? 0, 3);
+defUnit.stamina = Math.max(0, defUnit.stamina - 20);
+for (const u of state.units) {
+if (u.side === atkUnit.side) changeMorale(u, 15, state.units);
+else changeMorale(u, -20, state.units);
+}
+state.duelWinsByGeneral[atkUnit.generalId] = (state.duelWinsByGeneral[atkUnit.generalId] || 0) + 1;
+d.logs.push(`「決鬥勝」${d.attackerName} 擊敗 ${d.defenderName}！敵軍損失 ${dealt} 兵、${d.defenderName} 負傷 3 回合（PvP/指揮 -10），我軍士氣 +15、敵軍士氣 -20！`);
+} else if (d.winner === 'defender') {
+const dealt = applyTroopDamage(atkUnit, Math.round(atkUnit.troops * 0.3), state.logs);
+atkUnit.status.woundedTurns = Math.max(atkUnit.status.woundedTurns?? 0, 3);
+atkUnit.stamina = Math.max(0, atkUnit.stamina - 20);
+for (const u of state.units) {
+if (u.side === defUnit.side) changeMorale(u, 15, state.units);
+else changeMorale(u, -20, state.units);
+}
+state.duelWinsByGeneral[defUnit.generalId] = (state.duelWinsByGeneral[defUnit.generalId] || 0) + 1;
+d.logs.push(`「決鬥敗」${d.defenderName} 擊敗 ${d.attackerName}！我軍損失 ${dealt} 兵、${d.attackerName} 負傷 3 回合，敵軍士氣 +15、我軍士氣 -20！`);
+} else {
+applyTroopDamage(atkUnit, Math.round(atkUnit.troops * 0.08), state.logs);
+applyTroopDamage(defUnit, Math.round(defUnit.troops * 0.08), state.logs);
+d.logs.push(`大戰 ${d.round} 回合不分勝負，雙方各小損兵力。`);
+}
+state.logs.push(d.logs[d.logs.length - 1]);
 }
 
 export function closeDuelModal(prev: BattleState): BattleState {
-  const d = prev.duel;
-  // 單挑已打完才可安靜關窗；未打完關窗算發起方棄權（#72）
-  if (!d || d.finished) return { ...prev, duel: null };
-  const state: BattleState = structuredClone(prev);
-  const duel = state.duel!;
-  duel.finished = true;
-  duel.winner = 'defender';
-  const atkUnit = state.units.find((u) => u.id === duel.attackerUnitId);
-  const defUnit = state.units.find((u) => u.id === duel.defenderUnitId);
-  duel.logs.push(`【單挑棄權】${duel.attackerName} 關閉單挑視窗棄權，判 ${duel.defenderName} 獲勝！`);
-  if (atkUnit && defUnit) {
-    // 比照單挑敗方結算：守方士氣 +20、攻方士氣 -30，敗方體力歸零、勝方帶回單挑剩餘體力，敗方損兵 25%
-    for (const u of state.units) {
-      if (u.side === defUnit.side) changeMorale(u, 20, state.units);
-      else changeMorale(u, -30, state.units);
-    }
-    atkUnit.stamina = 0;
-    defUnit.stamina = Math.max(0, duel.defenderStamina);
-    applyTroopDamage(atkUnit, Math.round(atkUnit.troops * 0.25), state.logs);
-  }
-  state.logs.push(duel.logs[duel.logs.length - 1]);
-  state.duel = null;
-  return checkBattleFinished(state);
+const d = prev.duel;
+if (!d || d.finished) return {...prev, duel: null};
+// 未打完就關窗 = 發起方棄權
+const state: BattleState = structuredClone(prev);
+const duel = state.duel!;
+duel.finished = true;
+duel.winner = 'defender';
+duel.logs.push(`${duel.attackerName} 棄權，判 ${duel.defenderName} 獲勝！`);
+settleDuel(state, duel);
+state.duel = null;
+return checkBattleFinished(state);
+}
+
+// ===== 談判戰（舌戰）：5 回合出牌相剋 =====
+// 證據 ＞ 威脅 ＞ 承諾 ＞ 證據，特殊牌「揭穿」剋承諾與威脅、被證據剋。
+// 論點值 100 先歸零或 5 回合後高者勝；贏家讓敵軍混亂 2 回合＋士氣大跌。
+export function startBattleDebate(prev: BattleState, attackerId: string, defenderId: string): BattleState {
+const state: BattleState = structuredClone(prev);
+const atk = state.units.find((u) => u.id === attackerId);
+const def = state.units.find((u) => u.id === defenderId);
+if (!atk ||!def || atk.acted) return prev;
+if (hexDistance(atk.x, atk.y, def.x, def.y) > 2) return prev;
+if (atk.side === def.side || atk.troops <= 0 || def.troops <= 0) return prev;
+if (atk.side!== state.activeSide) return prev;
+if (state.duel || state.debate) return prev;
+
+const atkStats = getEffectiveStats(atk, state.units);
+const defStats = getEffectiveStats(def, state.units);
+atk.stamina = Math.max(0, atk.stamina - 8);
+
+const debate: DebateState = {
+attackerUnitId: atk.id,
+defenderUnitId: def.id,
+attackerName: atk.generalName,
+defenderName: def.generalName,
+attackerGeneralId: atk.generalId,
+defenderGeneralId: def.generalId,
+attackerZhi: atkStats.zhi,
+defenderZhi: defStats.zhi,
+attackerMei: atkStats.mei,
+defenderMei: defStats.mei,
+attackerPoints: 100,
+defenderPoints: 100,
+attackerHand: {...DEBATE_HAND},
+defenderHand: {...DEBATE_HAND},
+lastAttackerCard: null,
+lastDefenderCard: null,
+round: 1,
+logs: [`${atk.generalName}（計謀 ${atkStats.zhi}／號召 ${atkStats.mei}）VS ${def.generalName}（計謀 ${defStats.zhi}／號召 ${defStats.mei}）！證據＞威脅＞承諾＞證據，「揭穿」剋承諾與威脅！`],
+finished: false,
+winner: null,
+};
+state.debate = debate;
+atk.acted = true;
+state.logs.push(`${atk.generalName} 向 ${def.generalName} 展開談判攻勢！`);
+return state;
+}
+
+function pickAiDebateCard(db: DebateState): DebateCard {
+const available = (Object.keys(db.defenderHand) as DebateCard[]).filter((c) => db.defenderHand[c] > 0);
+// AI 會猜玩家上一張並出剋制牌（35%）
+if (db.lastAttackerCard && Math.random() < 0.35) {
+const counter = available.find((c) => debateCardBeats(c, db.lastAttackerCard as DebateCardKind));
+if (counter) return counter;
+}
+return available[Math.floor(Math.random() * available.length)]?? 'evidence';
+}
+
+export function resolveDebateRound(prev: BattleState, playerCard: DebateCard): BattleState {
+const state: BattleState = structuredClone(prev);
+const db = state.debate;
+if (!db || db.finished) return prev;
+if (db.attackerHand[playerCard] <= 0) return prev;
+
+const aiCard = pickAiDebateCard(db);
+db.attackerHand[playerCard] -= 1;
+db.defenderHand[aiCard] -= 1;
+
+const powerA = 10 + (db.attackerZhi + db.attackerMei) / 2 * 0.08 + Math.max(0, (db.attackerZhi + db.attackerMei - db.defenderZhi - db.defenderMei)) * 0.05;
+const powerD = 10 + (db.defenderZhi + db.defenderMei) / 2 * 0.08 + Math.max(0, (db.defenderZhi + db.defenderMei - db.attackerZhi - db.attackerMei)) * 0.05;
+
+let dmgToD = 0;
+let dmgToA = 0;
+let note = '';
+if (debateCardBeats(playerCard, aiCard)) {
+dmgToD = Math.round(powerA * 1.5);
+note = `「${DEBATE_CARD_LABEL[playerCard]}」剋「${DEBATE_CARD_LABEL[aiCard]}」，${db.defenderName} 被說得啞口無言！`;
+} else if (debateCardBeats(aiCard, playerCard)) {
+dmgToA = Math.round(powerD * 1.5);
+note = `「${DEBATE_CARD_LABEL[aiCard]}」剋「${DEBATE_CARD_LABEL[playerCard]}」，${db.attackerName} 被反將一軍！`;
+} else {
+dmgToD = Math.round(powerA * 0.55);
+dmgToA = Math.round(powerD * 0.55);
+note = '雙方各說各話，論點都有損耗。';
+}
+
+db.defenderPoints = Math.max(0, db.defenderPoints - dmgToD);
+db.attackerPoints = Math.max(0, db.attackerPoints - dmgToA);
+db.lastAttackerCard = playerCard;
+db.lastDefenderCard = aiCard;
+db.logs.push(
+`第 ${db.round} 回合：${db.attackerName} 出「${DEBATE_CARD_LABEL[playerCard]}」vs ${db.defenderName} 出「${DEBATE_CARD_LABEL[aiCard]}」${note} 論點 ${db.attackerPoints}: ${db.defenderPoints}`
+);
+
+if (db.defenderPoints <= 0 || db.attackerPoints <= 0 || db.round >= 5) {
+db.finished = true;
+if (db.defenderPoints <= 0 && db.attackerPoints > 0) db.winner = 'attacker';
+else if (db.attackerPoints <= 0 && db.defenderPoints > 0) db.winner = 'defender';
+else if (db.attackerPoints > db.defenderPoints) db.winner = 'attacker';
+else if (db.defenderPoints > db.attackerPoints) db.winner = 'defender';
+else db.winner = 'draw';
+settleDebate(state, db);
+} else {
+db.round += 1;
+}
+return checkBattleFinished(state);
+}
+
+function settleDebate(state: BattleState, db: DebateState): void {
+const atkUnit = state.units.find((u) => u.id === db.attackerUnitId);
+const defUnit = state.units.find((u) => u.id === db.defenderUnitId);
+if (!atkUnit ||!defUnit) return;
+if (db.winner === 'attacker') {
+defUnit.status.confusedTurns = Math.max(defUnit.status.confusedTurns, 2);
+changeMorale(defUnit, -25, state.units);
+changeMorale(atkUnit, 10, state.units);
+db.logs.push(`「談判勝」${db.attackerName} 說服全場！${db.defenderName} 軍心大亂，混亂 2 回合不能行動、士氣 -25！`);
+} else if (db.winner === 'defender') {
+atkUnit.status.confusedTurns = Math.max(atkUnit.status.confusedTurns, 1);
+changeMorale(atkUnit, -25, state.units);
+changeMorale(defUnit, 10, state.units);
+db.logs.push(`${db.defenderName} 反客為主！${db.attackerName} 被說得動搖，混亂 1 回合、士氣 -25！`);
+} else {
+changeMorale(atkUnit, -8, state.units);
+changeMorale(defUnit, -8, state.units);
+db.logs.push(`談判破裂，雙方士氣各 -8。`);
+}
+state.logs.push(db.logs[db.logs.length - 1]);
+}
+
+export function closeDebateModal(prev: BattleState): BattleState {
+const db = prev.debate;
+if (!db || db.finished) return {...prev, debate: null};
+const state: BattleState = structuredClone(prev);
+const debate = state.debate!;
+debate.finished = true;
+debate.winner = 'defender';
+debate.logs.push(`${debate.attackerName} 中途離席，判 ${debate.defenderName} 獲勝！`);
+settleDebate(state, debate);
+state.debate = null;
+return checkBattleFinished(state);
+}
+
+/** 待機：結束該單位本回合（移動與行動都算用完）。 */
+export function waitBattleUnit(prev: BattleState, unitId: string): BattleState {
+const state: BattleState = structuredClone(prev);
+const unit = state.units.find((u) => u.id === unitId);
+if (!unit || unit.troops <= 0 || unit.side!== state.activeSide || unit.acted) return prev;
+unit.moved = true;
+unit.acted = true;
+state.logs.push(`${unit.generalName} 原地待機。`);
+return state;
 }
 
 export function beginSideTurn(prev: BattleState): BattleState {
@@ -1549,10 +1707,23 @@ export function beginSideTurn(prev: BattleState): BattleState {
     if (u.side !== prevSide || u.troops <= 0) continue;
     if (u.status.slowedTurns > 0) u.status.slowedTurns -= 1;
     if (u.status.chainedTurns > 0) u.status.chainedTurns -= 1;
+    if ((u.status.rootedTurns ?? 0) > 0) u.status.rootedTurns = (u.status.rootedTurns ?? 0) - 1;
+    if ((u.status.woundedTurns ?? 0) > 0) u.status.woundedTurns = (u.status.woundedTurns ?? 0) - 1;
   }
 
   if (nextSide === 'attacker') {
     state.turn += 1;
+    // 火焰格熄滅倒數
+    if (state.fireTurns) {
+      for (const key of Object.keys(state.fireTurns)) {
+        state.fireTurns[key] -= 1;
+        if (state.fireTurns[key] <= 0) {
+          const [fx, fy] = key.split(',').map(Number);
+          if (state.terrain[fy]?.[fx] === 'fire') state.terrain[fy][fx] = 'plain';
+          delete state.fireTurns[key];
+        }
+      }
+    }
     if (state.eastWindTurns > 0) {
       state.eastWindTurns -= 1;
       if (state.eastWindTurns === 0) {
@@ -1576,6 +1747,12 @@ export function beginSideTurn(prev: BattleState): BattleState {
     // Cooldowns
     for (const k of Object.keys(u.cooldowns)) {
       if (u.cooldowns[k] > 0) u.cooldowns[k] -= 1;
+    }
+    // 火焰格：站在火上每回合損失 8% 兵力
+    if (state.terrain[u.y][u.x] === 'fire') {
+      const fireDmg = Math.max(1, Math.round(u.troops * 0.08));
+      const dealtFire = applyTroopDamage(u, fireDmg, state.logs);
+      state.logs.push(`【火焰格】${u.generalName} 站在火焰上，損失 ${dealtFire} 兵！快移動離開！`);
     }
     // Burn DoT (8% troops, #69：拿掉最低 30 傷，burn = max(1, round(troops × 0.08)))
     if (u.status.burnTurns > 0) {
@@ -2348,7 +2525,7 @@ export function runAiBattleTurn(prev: BattleState): BattleState {
         }
       } else {
         const tRange = getUnitAttackRange(unit, state.terrain[unit.y][unit.x]);
-        const tDist = manhattan(unit.x, unit.y, taunter.x, taunter.y);
+        const tDist = hexDistance(unit.x, unit.y, taunter.x, taunter.y);
         if (tDist >= tRange.min && tDist <= tRange.max) {
           state = attackBattleUnit(state, unit.id, taunter.id);
         } else if (!unit.moved) {
@@ -2358,14 +2535,14 @@ export function runAiBattleTurn(prev: BattleState): BattleState {
           });
           reachable.sort(
             (a, b) =>
-              manhattan(a.x, a.y, taunter.x, taunter.y) - manhattan(b.x, b.y, taunter.x, taunter.y)
+              hexDistance(a.x, a.y, taunter.x, taunter.y) - hexDistance(b.x, b.y, taunter.x, taunter.y)
           );
           if (reachable.length > 0) {
             state = moveBattleUnit(state, unit.id, reachable[0].x, reachable[0].y);
             const movedUnit = state.units.find((u) => u.id === unit.id);
             if (movedUnit && !movedUnit.acted) {
               const mRange = getUnitAttackRange(movedUnit, state.terrain[movedUnit.y][movedUnit.x]);
-              const mDist = manhattan(movedUnit.x, movedUnit.y, taunter.x, taunter.y);
+              const mDist = hexDistance(movedUnit.x, movedUnit.y, taunter.x, taunter.y);
               if (mDist >= mRange.min && mDist <= mRange.max) {
                 state = attackBattleUnit(state, movedUnit.id, taunter.id);
               }
@@ -2389,21 +2566,21 @@ export function runAiBattleTurn(prev: BattleState): BattleState {
           matchedTarget = enemies.find(
             (e) =>
               state.terrain[e.y][e.x] === 'forest' &&
-              manhattan(unit.x, unit.y, e.x, e.y) <= sDef.range
+              hexDistance(unit.x, unit.y, e.x, e.y) <= sDef.range
           );
         } else if (trig.condition === 'enemy_troops_2x') {
           matchedTarget = enemies.find(
-            (e) => e.troops >= unit.troops * 2 && manhattan(unit.x, unit.y, e.x, e.y) <= sDef.range
+            (e) => e.troops >= unit.troops * 2 && hexDistance(unit.x, unit.y, e.x, e.y) <= sDef.range
           );
         } else if (trig.condition === 'enemy_high_wu_near') {
           matchedTarget = enemies.find(
-            (e) => e.stats.wu >= 85 && manhattan(unit.x, unit.y, e.x, e.y) <= sDef.range
+            (e) => e.stats.wu >= 85 && hexDistance(unit.x, unit.y, e.x, e.y) <= sDef.range
           );
         } else if (trig.condition === 'enemy_in_water') {
           matchedTarget = enemies.find(
             (e) =>
               state.terrain[e.y][e.x] === 'water' &&
-              manhattan(unit.x, unit.y, e.x, e.y) <= sDef.range
+              hexDistance(unit.x, unit.y, e.x, e.y) <= sDef.range
           );
         }
         if (matchedTarget) {
@@ -2457,17 +2634,17 @@ export function runAiBattleTurn(prev: BattleState): BattleState {
         } else if (policy === 'lure' && state.turn <= 2) {
           // Pull back slightly first 2 turns
           reachable.sort(
-            (a, b) => manhattan(b.x, b.y, nearest.x, nearest.y) - manhattan(a.x, a.y, nearest.x, nearest.y)
+            (a, b) => hexDistance(b.x, b.y, nearest.x, nearest.y) - hexDistance(a.x, a.y, nearest.x, nearest.y)
           );
           state = moveBattleUnit(state, unit.id, reachable[0].x, reachable[0].y);
         } else {
           // Aggressive: move closest to attack range
           reachable.sort((a, b) => {
-            const da = Math.abs(manhattan(a.x, a.y, nearest.x, nearest.y) - range.max);
-            const db = Math.abs(manhattan(b.x, b.y, nearest.x, nearest.y) - range.max);
+            const da = Math.abs(hexDistance(a.x, a.y, nearest.x, nearest.y) - range.max);
+            const db = Math.abs(hexDistance(b.x, b.y, nearest.x, nearest.y) - range.max);
             return da - db;
           });
-          if (manhattan(unit.x, unit.y, nearest.x, nearest.y) > range.max) {
+          if (hexDistance(unit.x, unit.y, nearest.x, nearest.y) > range.max) {
             state = moveBattleUnit(state, unit.id, reachable[0].x, reachable[0].y);
           }
         }
@@ -2483,8 +2660,8 @@ export function runAiBattleTurn(prev: BattleState): BattleState {
         e.side !== side &&
         e.troops > 0 &&
         !e.status.hidden &&
-        manhattan(refreshed.x, refreshed.y, e.x, e.y) >= range.min &&
-        manhattan(refreshed.x, refreshed.y, e.x, e.y) <= range.max
+        hexDistance(refreshed.x, refreshed.y, e.x, e.y) >= range.min &&
+        hexDistance(refreshed.x, refreshed.y, e.x, e.y) <= range.max
     );
     const targetInRange = pickWeakestEnemy(inRangeEnemies, refreshed.x, refreshed.y);
 
@@ -2504,13 +2681,13 @@ export function runAiBattleTurn(prev: BattleState): BattleState {
             e.side !== side &&
             e.troops > 0 &&
             !e.status.hidden &&
-            manhattan(refreshed.x, refreshed.y, e.x, e.y) <= sDef.range
+            hexDistance(refreshed.x, refreshed.y, e.x, e.y) <= sDef.range
         )
         .sort(
           (a, b) =>
             a.troops - b.troops ||
-            manhattan(refreshed.x, refreshed.y, a.x, a.y) -
-              manhattan(refreshed.x, refreshed.y, b.x, b.y)
+            hexDistance(refreshed.x, refreshed.y, a.x, a.y) -
+              hexDistance(refreshed.x, refreshed.y, b.x, b.y)
         );
       if (inRange.length === 0) continue;
       usable.push({ sid, target: inRange[0] });
