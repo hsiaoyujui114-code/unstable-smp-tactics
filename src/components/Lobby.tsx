@@ -27,6 +27,7 @@ import {
 
 interface LobbyProps {
   onStartGame: (config: RoomConfig) => void;
+  onStartBrawl?: () => void;
 }
 
 function generateRoomCode(): string {
@@ -56,7 +57,7 @@ const FACTION_DESC: Record<
   nanman: { name: '終界文明', motto: 'SpokeIsHere 領軍・End Civilization 城堡・終界重裝隊' },
 };
 
-export const Lobby: React.FC<LobbyProps> = ({ onStartGame }) => {
+export const Lobby: React.FC<LobbyProps> = ({ onStartGame, onStartBrawl }) => {
   const [step, setStep] = useState<'welcome' | 'setup'>('welcome');
   const [mode, setMode] = useState<GameMode>('quick');
   const [roomCode, setRoomCode] = useState<string>(generateRoomCode());
@@ -226,7 +227,18 @@ export const Lobby: React.FC<LobbyProps> = ({ onStartGame }) => {
             </div>
           </div>
 
-          <div className="welcome-prompt">請選擇遊玩模式，開始挑選領隊出征：</div>
+          <div className="welcome-prompt">請選擇遊玩模式：</div>
+
+          <button className="hero-mode-card card-brawl" onClick={() => onStartBrawl?.()}>
+            <div className="mode-card-tag">⭐ 主打模式・不用佔地盤・直接互打</div>
+            <h2>⚔️ 大戰場互打</h2>
+            <p>
+              五大勢力同場混戰・活到最後！Invisible Mafia、主世界聯軍、地獄王國、PrinceZam 帝國、終界文明各帶 6 支隊伍，
+              30 支隊伍在一張大六角戰場上直接互打，AI 之間也會互相廝殺。縮圈、空投補給、擊殺回血、閃電風暴，
+              像 Unstable SMP 世界大戰一樣，活到最後的勢力獲勝！
+            </p>
+            <div className="mode-card-cta">選勢力，馬上開打 →</div>
+          </button>
 
           <div className="welcome-mode-cards">
             <button className="hero-mode-card card-quick" onClick={() => handleSelectMode('quick')}>

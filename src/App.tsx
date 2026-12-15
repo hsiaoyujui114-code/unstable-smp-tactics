@@ -7,6 +7,7 @@ import { DefensePresetModal } from './components/DefensePresetModal';
 import { DiplomacyPanel } from './components/DiplomacyPanel';
 import { GeneralsPanel } from './components/GeneralsPanel';
 import { Lobby } from './components/Lobby';
+import { BrawlMode } from './components/BrawlMode';
 import { RecruitAndShopPanel } from './components/RecruitAndShopPanel';
 import { SaveLoadModal } from './components/SaveLoadModal';
 import { StatsModal } from './components/StatsModal';
@@ -99,6 +100,7 @@ function makeMilitiaGeneral(): General {
 
 export function App() {
   const [config, setConfig] = useState<RoomConfig | null>(null);
+  const [brawlMode, setBrawlMode] = useState(false); // 大戰場互打（主打模式，獨立於戰略地圖）
   const [nodes, setNodes] = useState<MapNode[]>([]);
   const [generals, setGenerals] = useState<General[]>([]);
   const [economies, setEconomies] = useState<Record<FactionId, FactionEconomy>>({} as Record<FactionId, FactionEconomy>);
@@ -1556,8 +1558,12 @@ export function App() {
     return () => clearInterval(timer);
   }, [config, winnerBanner]);
 
+  if (brawlMode) {
+    return <BrawlMode onExit={() => setBrawlMode(false)} />;
+  }
+
   if (!config || !playerEcon) {
-    return <Lobby onStartGame={handleStartGame} />;
+    return <Lobby onStartGame={handleStartGame} onStartBrawl={() => setBrawlMode(true)} />;
   }
 
   // ===== ACTIONS =====
